@@ -1,0 +1,3086 @@
+diff --git a/tests/unit/service/test_gateway_batch_ack.py b/tests/unit/service/test_gateway_batch_ack.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/service/test_gateway_batch_ack.py
+@@ -0,0 +1,392 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise the actual storage loop without starting services or installing MQTT."""
++import base64
++import concurrent.futures
++import json
++import logging
++import sys
++from types import SimpleNamespace
++from unittest import TestCase
++from unittest.mock import patch
++
++from thingsboard_gateway.gateway.constants import DEV_MODE_PARAMETER_NAME
++from thingsboard_gateway.gateway.entities.converted_data import ConvertedData
++from thingsboard_gateway.gateway.entities.datapoint_key import DatapointKey
++from thingsboard_gateway.gateway.entities.telemetry_entry import TelemetryEntry
++
++
++class OfflineSDK:
++    def _wait_for_rate_limit_released(self, timeout, message_rate_limit, dp_rate_limit=None, amount=1):
++        raise NotImplementedError
++
++# The gateway normally imports the MQTT SDK (or installs it on import). Keep
++# protocol, provisioning, config and update dependencies out of offline tests.
++sdk = SimpleNamespace(TBGatewayMqttClient=OfflineSDK, TBDeviceMqttClient=object,
++                      GATEWAY_ATTRIBUTES_RESPONSE_TOPIC="", GATEWAY_ATTRIBUTES_TOPIC="")
++with patch.dict("os.environ", {DEV_MODE_PARAMETER_NAME: "false"}), patch.dict(sys.modules, {
++    "tb_gateway_mqtt": sdk, "tb_device_mqtt": SimpleNamespace(), "socks": SimpleNamespace(),
++    "yaml": SimpleNamespace(safe_load=None), "regex": SimpleNamespace(fullmatch=None),
++    "requests": SimpleNamespace(ConnectionError=ConnectionError, post=None), "pybase64": base64,
++}):
++    from thingsboard_gateway.gateway import tb_gateway_service as service
++    from thingsboard_gateway.gateway import tb_client
++
++
++class Publish:
++    """The SDK can return rc=0 after waiting even if a split part timed out."""
++    TB_ERR_SUCCESS = 0
++
++    def __init__(self, *published, rc=0, on_wait=None):
++        self.message_info = [SimpleNamespace(mid=i, is_published=lambda ok=ok: ok)
++                             for i, ok in enumerate(published, 1)]
++        self.status = rc
++        self.on_wait = on_wait
++
++    def rc(self):
++        return self.status
++
++    def get(self):
++        if self.on_wait:
++            self.on_wait()
++        return self.rc()
++
++
++class Client:
++    def __init__(self, outcomes, qos=1):
++        self._client = SimpleNamespace(_max_queued_messages=100)
++        self.quality_of_service = qos
++        self.outcomes = iter(outcomes)
++        self.calls = []
++
++    def gw_send_telemetry(self, device, data, quality_of_service):
++        self.calls.append((device, data, quality_of_service))
++        result = next(self.outcomes)
++        if isinstance(result, Exception):
++            raise result
++        return result
++
++    gw_send_attributes = gw_send_telemetry
++
++    def send_attributes(self, data, quality_of_service):
++        return self.gw_send_telemetry("gateway", data, quality_of_service)
++
++    send_telemetry = send_attributes
++
++
++def read_packs(storage, client, attempts=1, configure=None):
++    """Run the gateway sender synchronously, stopping before the next pack."""
++    gateway = service.TBGatewayService.__new__(service.TBGatewayService)
++    with patch.object(gateway, "load_custom_rpc_methods"):
++        gateway._TBGatewayService__init_variables()
++    gateway.name = "gateway"
++    gateway._event_storage = storage
++    gateway._TBGatewayService__latency_debug_mode = False
++    gateway._TBGatewayService__min_pack_send_delay_ms = 0
++    gateway.tb_client = SimpleNamespace(client=client, is_connected=lambda: True, connection_generation=1)
++    gateway.quality_of_service = client.quality_of_service
++    counts = dict.fromkeys(service.StatisticsService.STATISTICS_STORAGE, 0)
++    get_pack = storage.get_event_pack
++
++    def next_pack():
++        nonlocal attempts
++        if attempts == 0:
++            gateway.stopped = True
++            return []
++        attempts -= 1
++        return get_pack()
++
++    def wait(_):
++        if not attempts or not gateway.tb_client.is_connected():
++            gateway.stopped = True
++
++    logger = logging.getLogger("service")
++    executor = gateway._TBGatewayService__messages_confirmation_executor
++    try:
++        if configure:
++            configure(gateway)
++        with patch.object(service, "log", logger), patch.object(logger, "disabled", True), \
++                patch.object(storage, "get_event_pack", next_pack), patch.object(gateway.stop_event, "wait", wait), \
++                patch.object(service.StatisticsService, "ENABLED", True), \
++                patch.object(service.StatisticsService, "STATISTICS_STORAGE", counts):
++            gateway._TBGatewayService__read_data_from_storage()
++    finally:
++        executor.shutdown(wait=True)
++    return counts
++
++
++A = {"deviceName": "A", "telemetry": [{"ts": 10, "values": {"power": 1}}]}
++B = {"deviceName": "B", "telemetry": [{"ts": 20, "values": {"power": 2}}]}
++
++
++class TestGatewayBatchAck(TestCase):
++    def exercise(self, records, outcomes, *, remaining, qos=1, attempts=1, configure=None):
++        storage = service.MemoryEventStorage({}, logging.getLogger("storage"), None)
++        original = [json.dumps(record) if isinstance(record, dict) else record for record in records]
++        for row in original:
++            self.assertTrue(storage.put(row))
++        client = Client(outcomes, qos)
++        counts = read_packs(storage, client, attempts, configure)
++        self.assertEqual(storage.get_event_pack(), original if remaining else [])
++        self.assertEqual(counts["platformMsgPushed"], 0 if remaining else len(records))
++        if remaining:
++            self.assertEqual((counts["platformTsProduced"], counts["platformAttrProduced"]), (0, 0))
++        return client.calls, counts
++
++    def test_throw_before_second_receipt_retains_both_records(self):
++        calls, _ = self.exercise([A, B], [Publish(True), OSError()], remaining=True)
++        self.assertEqual([name for name, _, _ in calls], ["A", "B"])
++
++    def test_partial_send_does_not_append_old_payload_on_retry(self):
++        calls, stats = self.exercise([A, B], [Publish(True), OSError(), Publish(True), Publish(True)],
++                                     attempts=2, remaining=False)
++        self.assertEqual(calls, [("A", A["telemetry"], 1), ("B", B["telemetry"], 1)] * 2)
++        self.assertEqual(stats["platformTsProduced"], 2)
++
++    def test_one_failed_part_or_empty_result_is_not_success(self):
++        for bad in (Publish(True, False), Publish(), Publish(True, rc=7), None, Publish(True, rc=False)):
++            with self.subTest(receipt=bad):
++                self.exercise([A, B], [Publish(True), bad], remaining=True)
++
++    def test_reusing_one_receipt_cannot_cover_two_calls(self):
++        reply = Publish(True)
++        self.exercise([A, B], [reply, reply], remaining=True)
++
++    def test_attribute_and_telemetry_each_need_confirmation(self):
++        both = dict(A, attributes={"mode": "run"})
++        self.exercise([both], [Publish(True), OSError()], remaining=True)
++        self.exercise([both], [Publish(True), Publish(False)], remaining=True)
++
++    def test_merge_by_device_and_route_gateway_and_renamed_device(self):
++        rows = [A, dict(B, deviceName="A"), dict(B, deviceName="currentThingsBoardGateway", attributes={"n": 5})]
++
++        def rename(gateway):
++            gateway._TBGatewayService__renamed_devices["A"] = "sensor"
++
++        calls, counts = self.exercise(rows, [Publish(True, True), Publish(True), Publish(True)],
++                                      remaining=False, configure=rename)
++        self.assertEqual(calls, [("sensor", A["telemetry"] + B["telemetry"], 1),
++                                 ("gateway", {"n": 5}, 1), ("gateway", B["telemetry"], 1)])
++        self.assertEqual((counts["platformTsProduced"], counts["platformAttrProduced"]), (3, 1))
++
++    def test_qos_zero_checks_submission_without_waiting_for_puback(self):
++        waits = []
++        self.exercise([A], [Publish(False, on_wait=lambda: waits.append(1))], remaining=False, qos=0)
++        self.assertEqual(waits, [])
++        for bad in (None, Publish(), Publish(False, rc=4), Publish(False, rc=False), OSError()):
++            with self.subTest(receipt=bad):
++                self.exercise([A], [bad], remaining=True, qos=0)
++
++    def test_no_cleanup_on_empty_invalid_or_incomplete_pack(self):
++        self.exercise([], [], remaining=False)
++        for rows in ([{"deviceName": "A"}], [A, "{"], [A, {"deviceName": "B", "telemetry": []}]):
++            with self.subTest(rows=rows):
++                self.exercise(rows, [Publish(True)], remaining=True)
++
++    def test_short_confirmation_result_retains_pack(self):
++        def truncate(gateway):
++            gateway._TBGatewayService__messages_confirmation_executor.map = lambda fn, events: [True]
++
++        self.exercise([A, B], [Publish(True), Publish(True)], remaining=True, configure=truncate)
++
++    def test_sender_early_return_cannot_reduce_the_plan(self):
++        def truncate(gateway):
++            send = gateway._TBGatewayService__send_data
++            gateway._TBGatewayService__send_data = lambda pack, **kw: send({"A": pack["A"]}, **kw)
++
++        calls, _ = self.exercise([A, B], [Publish(True)], remaining=True, configure=truncate)
++        self.assertEqual(calls, [("A", A["telemetry"], 1)])
++
++    def test_explicit_qos_one_overrides_zero_client_default(self):
++        def override(gateway):
++            gateway.quality_of_service = 1
++
++        calls, _ = self.exercise([A], [Publish(False)], remaining=True, qos=0, configure=override)
++        self.assertEqual(calls, [("A", A["telemetry"], 1)])
++
++    def test_disconnect_between_calls_cannot_start_another_publish(self):
++        def disconnect(gateway):
++            client = gateway.tb_client.client
++            gateway.tb_client.is_connected = lambda: not client.calls
++
++        calls, _ = self.exercise([A, B], [Publish(True), Publish(True)], remaining=True, configure=disconnect)
++        self.assertEqual(calls, [("A", A["telemetry"], 1)])
++
++    def test_single_message_info_and_rejected_wait(self):
++        for done in (True, False):
++            with self.subTest(published=done):
++                reply = Publish(done)
++                reply.message_info = reply.message_info[0]
++                self.exercise([A], [reply], remaining=not done)
++
++    def test_retry_after_rejected_receipt_does_not_carry_data_forward(self):
++        calls, _ = self.exercise([A, B], [Publish(True), Publish(False), Publish(True), Publish(True)],
++                                 attempts=2, remaining=False)
++        self.assertEqual(calls, [("A", A["telemetry"], 1), ("B", B["telemetry"], 1)] * 2)
++
++    def test_connect_callback_marks_a_new_session_only_on_success(self):
++        client = service.TBClient.__new__(service.TBClient)
++        client._TBClient__logger = logging.getLogger("test")
++        client._TBClient__host, client._TBClient__port = "offline", 0
++        client._TBClient__initial_connection_done = True
++        client._TBClient__service_subscription_callbacks = []
++        client.client = SimpleNamespace(_on_connect=lambda *args: None)
++        client.connection_generation = 9
++        client._on_connect(None, None, None, 1, None)
++        self.assertEqual(client.connection_generation, 9)
++        client._on_connect(None, None, None, SimpleNamespace(value=0, getName=lambda: "Success"), None)
++        self.assertEqual(client.connection_generation, 10)
++
++    def test_split_failure_even_when_client_reports_success(self):
++        received = Publish(True, True)
++        received.message_info[1] = received.message_info[0]
++        self.exercise([A], [received], remaining=True)
++
++    def test_all_parts_and_all_calls_must_be_present_before_retiring(self):
++        reply = Publish(True)
++        reply.message_info[0].mid = None  # SDK stopped before publishing
++        self.exercise([A], [reply], remaining=True, qos=0)
++        self.exercise([A], [Publish(True)], remaining=True, qos=2)
++
++    def test_reconnect_stop_and_config_change_during_confirmation(self):
++        for action in ("reconnect", "stop", "configure", "replace_storage", "replace_client", "change_qos"):
++            with self.subTest(action=action):
++                reply = Publish(True)
++
++                def setup(gateway):
++                    def interrupt():
++                        if action == "reconnect":
++                            gateway.tb_client.connection_generation += 1
++                        elif action == "stop":
++                            gateway.stopped = True
++                        elif action == "configure":
++                            gateway._TBGatewayService__remote_configurator = SimpleNamespace(in_process=True)
++                        elif action == "change_qos":
++                            gateway.quality_of_service = 0
++                        elif action == "replace_client":
++                            gateway.tb_client.client = Client([])
++                        else:
++                            gateway._event_storage = service.MemoryEventStorage({}, logging.getLogger("new"), None)
++                    reply.on_wait = interrupt
++
++                self.exercise([A], [reply], remaining=True, configure=setup)
++
++    def test_wait_exception_does_not_authorize_cleanup(self):
++        def timeout():
++            raise TimeoutError()
++
++        self.exercise([A], [Publish(True, on_wait=timeout)], remaining=True)
++
++    def test_first_oversized_value_does_not_enqueue_an_empty_record(self):
++        for field in ("telemetry", "attributes"):
++            with self.subTest(field=field):
++                first = ConvertedData("A")
++                value = "x" * 8100
++                if field == "telemetry":
++                    first.add_to_telemetry(TelemetryEntry({DatapointKey("power"): value}, ts=1))
++                    expected = [{"ts": 1, "values": {"power": value}}]
++                else:
++                    first.add_to_attributes(DatapointKey("power"), value)
++                    expected = {"power": value}
++                self.assertTrue(service.TBUtility.validate_converted_data(first))
++                second = ConvertedData("B")
++                second.add_to_telemetry(TelemetryEntry({DatapointKey("power"): 2}, ts=20))
++                storage = service.MemoryEventStorage({}, logging.getLogger("storage"), None)
++                client = Client([Publish(True), Publish(True)])
++
++                def ingest(gateway):
++                    # Queue while offline so no device registration is attempted.
++                    with patch.object(gateway, "get_max_payload_size_bytes", return_value=8196), \
++                            patch.object(gateway.tb_client, "is_connected", return_value=False):
++                        gateway._TBGatewayService__send_to_storage_new_formatted_data("input", "1", [first, second])
++                    self.assertEqual(len(storage.get_event_pack()), 2)
++
++                counts = read_packs(storage, client, configure=ingest)
++                self.assertEqual(client.calls, [("A", expected, 1), ("B", B["telemetry"], 1)])
++                self.assertEqual(counts["platformMsgPushed"], 2)
++                self.assertEqual(storage.get_event_pack(), [])
++
++    def test_split_keeps_nonempty_prefix_and_indivisible_value(self):
++        record = ConvertedData("A")
++        record.add_to_attributes(DatapointKey("mode"), 3)
++        record.add_to_telemetry(TelemetryEntry({DatapointKey("power"): "x" * 8100}, ts=1))
++        head, tail = record.convert_to_objects_with_maximal_size(8196)
++        self.assertEqual(head.to_dict()["attributes"], {"mode": 3})
++        self.assertEqual(tail.to_dict()["telemetry"], record.to_dict()["telemetry"])
++
++    def test_split_rate_limit_failure_is_visible_to_the_pack_sender(self):
++        # SDK 1.13.13 passes amount only on per-part checks. On failure it
++        # drops that part's result, then returns earlier successful handles.
++        connection = tb_client.TBClient.__new__(tb_client.TBClient)
++        connection._TBClient__host, connection._TBClient__port = "offline", 0
++        connection._TBClient__username = connection._TBClient__password = connection._TBClient__client_id = ""
++        connection._TBClient__proxy_host = None
++        connection._TBClient__default_quality_of_service = 1
++        connection._TBClient__logger = logging.Logger("offline", logging.INFO)
++        for config in ({}, {"deviceDpRateLimits": "1:1"}):
++            with self.subTest(config=config), \
++                    patch.object(tb_client.TBUtility, "get_service_environmental_variables", return_value={}), \
++                    patch.object(tb_client.TBGatewayMqttClient, "__init__", return_value=None), \
++                    patch.object(tb_client.TBGatewayMqttClient, "_wait_for_rate_limit_released") as wait:
++                connection._TBClient__config = config
++                connection._create_mqtt_client({})
++                client = connection.client
++                wait.return_value = None
++                self.assertIsNone(client._wait_for_rate_limit_released(1, None, None, amount=1))
++                wait.return_value = Publish(False)
++                self.assertIs(client._wait_for_rate_limit_released(1, None, None), wait.return_value)
++                with self.assertRaises(TimeoutError):
++                    client._wait_for_rate_limit_released(1, None, None, amount=1)
++
++
++class TestGatewayRestartOrder(TestCase):
++    """Exercise service shutdown without starting a broker, daemon or replacement process."""
++
++    def run_restart(self, platform, result):
++        events = []
++        gateway = service.TBGatewayService.__new__(service.TBGatewayService)
++        gateway.stopped = False
++        gateway.stop_event = service.Event()
++        gateway.available_connectors_by_id = {}
++        gateway._TBGatewayService__messages_confirmation_executor = SimpleNamespace(
++            shutdown=lambda **kw: events.append("executor"))
++        gateway.tb_client = SimpleNamespace(disconnect=lambda: events.append("disconnect"),
++                                            stop=lambda: events.append("client"))
++        gateway._event_storage = SimpleNamespace(
++            stop=lambda: events.append("storage") or result,
++            uncommitted_count=7 if result is False else 0,
++            handoff_count=7 if result is False else 0)
++
++        def launch(*args, **kwargs):
++            events.append("launch")
++            if platform != "Windows":
++                raise SystemExit(0)
++
++        stream = SimpleNamespace(fileno=lambda: 1)
++        with patch.object(service, "log", create=True) as logger, \
++                patch.object(service, "platform_system", return_value=platform), \
++                patch.object(service, "stdin", stream), patch.object(service, "stdout", stream), \
++                patch.object(service, "stderr", stream), \
++                patch.object(service, "subprocess", SimpleNamespace(
++                    Popen=launch, STARTUPINFO=lambda: SimpleNamespace(dwFlags=0), STARTF_USESTDHANDLES=1)), \
++                patch.object(service, "os", SimpleNamespace(
++                    path=SimpleNamespace(abspath=lambda p: p, exists=lambda p: False), execv=launch)):
++            with self.assertRaises(SystemExit) as status:
++                gateway.restart_program()
++            return events, status.exception.code, logger
++
++    def test_storage_closes_before_process_replacement(self):
++        for platform in ("Windows", "Linux"):
++            for result in (True, None):  # Legacy storage drivers do not return a value.
++                with self.subTest(platform=platform, result=result):
++                    events, code, _ = self.run_restart(platform, result)
++                    self.assertEqual(events, ["storage", "executor", "disconnect", "client", "launch"])
++                    self.assertEqual(code, 0)
++
++    def test_incomplete_stop_closes_client_but_prevents_automatic_replacement(self):
++        for platform in ("Windows", "Linux"):
++            with self.subTest(platform=platform):
++                events, code, logger = self.run_restart(platform, False)
++                self.assertEqual(events, ["storage", "executor", "disconnect", "client"])
++                self.assertEqual(code, 1)
++                self.assertTrue(logger.error.called)
++                self.assertFalse(any(c.args[0] == "The gateway has been stopped." for c in logger.info.call_args_list))
+diff --git a/tests/unit/service/test_sqlite_handoff.py b/tests/unit/service/test_sqlite_handoff.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/service/test_sqlite_handoff.py
+@@ -0,0 +1,237 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Planned shutdown and restart against independent SQLite connections."""
++from contextlib import closing
++import json
++from logging import Logger
++import os
++from pathlib import Path
++import sqlite3
++from tempfile import TemporaryDirectory
++from threading import Event
++from time import monotonic, sleep
++from unittest import TestCase
++from unittest.mock import Mock, patch
++
++from thingsboard_gateway.storage.sqlite.sqlite_event_storage import SQLiteEventStorage
++
++
++class TestSQLiteHandoff(TestCase):
++    def setUp(self):
++        folder = TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.db = Path(folder.name) / "data.db"
++        self.file = self.db.with_suffix(".db.handoff")
++        self.config = {"data_file_path": folder.name + os.sep, "writing_batch_size": 2}
++        self.log = Logger("handoff")
++        self.log.trace = self.log.debug
++        self.log.disabled = True
++        self.store = self.open_store()
++        self.writer = self.store._SQLiteEventStorage__write_database
++        self.assertTrue(self.store.put("old"))
++        self.wait_for(lambda: self.rows() == ["old"])
++
++    def wait_for(self, predicate):
++        deadline = monotonic() + 3
++        while not predicate():
++            if monotonic() > deadline:
++                self.fail("test precondition timed out")
++            sleep(.005)
++
++    def open_store(self):
++        store = SQLiteEventStorage(self.config, self.log, Event())
++        self.addCleanup(store.stop)
++        return store
++
++    def rows(self):
++        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as conn:
++            return [row[0] for row in conn.execute("SELECT message FROM messages ORDER BY id")]
++
++    def locked_stop(self):
++        self.store._SQLiteEventStorage__join_thread_timeout = 1.5
++        with closing(sqlite3.connect(self.writer.db.data_file_path)) as blocker:
++            blocker.execute("BEGIN IMMEDIATE")
++            with self.writer.db.lock:
++                for message in ["A", "B", "重\n复", "重\n复", "E", "F", "G"]:
++                    self.assertTrue(self.store.put(message))
++            self.wait_for(lambda: self.writer.pending_count == 2)
++            self.assertFalse(self.store.stop())
++            self.assertFalse(self.writer.is_alive())
++            self.assertEqual(self.store.uncommitted_count, 7)
++            self.assertEqual(self.rows(), ["old"])
++            self.assertFalse(self.store.put("late"))
++            self.assertFalse(self.store.stop())
++
++    def test_restart_restores_pending_then_queue_before_new_admissions(self):
++        self.locked_stop()
++        first = self.open_store()
++        expected = ["old", "A", "B", "重\n复", "重\n复", "E", "F", "G"]
++        self.assertEqual(first.get_event_pack(), expected)
++        self.assertEqual(self.store.handoff_count, 7)
++        self.assertFalse(self.file.exists())
++        self.assertTrue(first.put("new"))
++        self.assertTrue(first.stop())
++        second = self.open_store()
++        self.assertEqual(second.get_event_pack(), expected + ["new"])
++        second.event_pack_processing_done()
++        self.assertTrue(second.stop())
++        self.assertEqual(self.open_store().get_event_pack(), [])
++
++    def test_restart_preserves_order_across_rotated_files(self):
++        self.writer.settings.size_limit = 0
++        self.assertTrue(self.writer.process_file_limit())
++        self.writer = self.store._SQLiteEventStorage__write_database
++        self.assertNotEqual(Path(self.writer.db.data_file_path), self.db)
++        self.locked_stop()
++        reopened = self.open_store()
++        self.assertEqual(reopened.get_event_pack(), ["old"])
++        reopened.event_pack_processing_done()
++        pack = reopened.get_event_pack() or reopened.get_event_pack()
++        self.assertEqual(pack, ["A", "B", "重\n复", "重\n复", "E", "F", "G"])
++
++    def test_missing_database_never_creates_an_empty_replacement(self):
++        self.locked_stop()
++        saved = self.db.with_suffix(".backup")
++        self.db.rename(saved)
++        with self.assertRaises(sqlite3.DatabaseError):
++            self.open_store()
++        self.assertFalse(self.db.exists())
++        self.assertTrue(self.file.exists())
++        saved.rename(self.db)
++        self.assertEqual(self.open_store().get_event_pack(), ["old", "A", "B", "重\n复", "重\n复", "E", "F", "G"])
++
++    def test_handoff_rejected_by_different_database_with_same_name(self):
++        self.locked_stop()
++        saved = self.db.with_suffix(".backup")
++        self.db.rename(saved)
++        original = self.file.read_bytes()
++        self.file.unlink()
++        other = self.open_store()
++        self.assertTrue(other.put("different"))
++        self.assertTrue(other.stop())
++        self.file.write_bytes(original)
++        with self.assertRaises(sqlite3.DatabaseError):
++            self.open_store()
++        self.assertEqual(self.rows(), ["different"])
++        self.assertEqual(self.file.read_bytes(), original)
++
++    def test_partial_replay_rolls_back_and_preserves_handoff(self):
++        self.locked_stop()
++        with closing(sqlite3.connect(self.db)) as conn:
++            conn.execute("""CREATE TRIGGER skip BEFORE INSERT ON messages WHEN NEW.message='B'
++                            BEGIN SELECT RAISE(IGNORE); END""")
++            with self.assertRaises(sqlite3.DatabaseError):
++                self.open_store()
++            self.assertEqual(self.rows(), ["old"])
++            self.assertTrue(self.file.exists())
++            conn.execute("DROP TRIGGER skip")
++        self.assertEqual(self.open_store().get_event_pack(), ["old", "A", "B", "重\n复", "重\n复", "E", "F", "G"])
++
++    def test_committed_recovery_survives_failed_cleanup_without_replay(self):
++        self.locked_stop()
++        with patch.object(Path, "unlink", side_effect=PermissionError):
++            with self.assertRaises(PermissionError):
++                self.open_store()
++        expected = ["old", "A", "B", "重\n复", "重\n复", "E", "F", "G"]
++        self.assertEqual(self.rows(), expected)
++        self.assertTrue(self.file.exists())
++        self.assertEqual(self.open_store().get_event_pack(), expected)
++        self.assertFalse(self.file.exists())
++
++    def test_damaged_record_never_enters_queue_or_gets_overwritten(self):
++        self.file.write_bytes(b"interrupted")
++        self.locked_stop()
++        with self.assertRaises(sqlite3.DatabaseError):
++            self.open_store()
++        self.assertEqual(self.file.read_bytes(), b"interrupted")
++        self.assertEqual(self.store.handoff_count, 0)
++        self.assertEqual(self.rows(), ["old"])
++
++    def test_resume_rejects_valid_json_with_damaged_payload(self):
++        self.locked_stop()
++        damaged = self.file.read_bytes().replace(b'"A"', b'"X"')
++        self.file.write_bytes(damaged)
++        with self.assertRaises(sqlite3.DatabaseError):
++            self.open_store()
++        self.assertEqual(self.file.read_bytes(), damaged)
++        self.assertEqual(self.rows(), ["old"])
++
++    def test_no_false_handoff_when_disk_sync_fails(self):
++        with patch("os.fsync", side_effect=OSError("disk full")):
++            self.locked_stop()
++        self.assertEqual(self.store.handoff_count, 0)
++        self.assertEqual(self.rows(), ["old"])
++
++    def test_failed_rollback_never_allows_automatic_replay(self):
++        db = self.writer.db
++        with patch.object(db, "commit", return_value=False), \
++                patch.object(db, "rollback", side_effect=sqlite3.OperationalError("rollback failed")):
++            self.assertTrue(self.store.put("uncertain"))
++            self.wait_for(lambda: self.writer.write_failed)
++            self.assertFalse(self.store.stop())
++        self.assertFalse(self.file.exists())
++        self.assertEqual(self.store.handoff_count, 0)
++        self.assertEqual(self.rows(), ["old"])
++
++    def test_lost_commit_reply_stops_writes_without_replaying_uncertain_batch(self):
++        db = self.writer.db
++        commit = db.commit
++
++        def lost_reply():
++            commit()
++            raise sqlite3.OperationalError("commit response lost")
++
++        with patch.object(db, "commit", side_effect=lost_reply):
++            self.assertTrue(self.store.put("uncertain"))
++            self.assertTrue(self.store.put("batch"))
++            self.wait_for(lambda: self.writer.write_failed)
++            self.assertFalse(self.store.put("late"))
++            self.assertFalse(self.store.stop())
++        self.assertFalse(self.file.exists())
++        self.assertEqual(self.open_store().get_event_pack(), ["old", "uncertain", "batch"])
++
++
++class TestRemoteStorageSwitch(TestCase):
++    def setUp(self):
++        # Reuse the gateway tests' offline MQTT imports. No request thread or broker.
++        from tests.unit.service.test_gateway_batch_ack import service
++        folder = TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.path = Path(folder.name) / "tb_gateway.json"
++        self.path.write_text('{"storage":{"type":"sqlite"}}', encoding="utf-8")
++        self.remote = object.__new__(service.RemoteConfigurator)
++        self.remote._RemoteConfigurator__log = Logger("storage-switch")
++        self.remote._config = {"storage": {"type": "sqlite"}}
++        self.gateway = self.remote._gateway = Mock(stopped=False)
++        self.gateway.get_config_path.return_value = folder.name + os.sep
++        self.old = self.gateway._event_storage
++        self.old.get_configuration.return_value = {"type": "sqlite"}
++        self.gateway.event_storage_types = {"sqlite": Mock(), "memory": Mock()}
++
++    def check_rejected(self):
++        before = self.path.read_bytes()
++        with self.assertLogs(self.remote._RemoteConfigurator__log, level="ERROR"):
++            result = self.remote._handle_storage_configuration_update({"type": "memory"})
++        self.assertIs(result, False)
++        self.old.stop.assert_called_once_with()
++        self.assertIs(self.gateway._event_storage, self.old)
++        self.assertEqual(self.remote.storage_configuration, {"type": "sqlite"})
++        self.assertEqual(self.path.read_bytes(), before)
++        for factory in self.gateway.event_storage_types.values():
++            factory.assert_not_called()
++        self.gateway.send_attributes.assert_not_called()
++
++    def test_incomplete_stop_blocks_remote_storage_switch(self):
++        self.old.stop.return_value = False
++        self.check_rejected()
++
++    def test_stop_exception_does_not_reopen_or_replace_storage(self):
++        self.old.stop.side_effect = OSError("shutdown failed")
++        self.check_rejected()
++
++    def test_legacy_none_stop_allows_one_switch(self):
++        self.old.stop.return_value = None
++        self.remote._handle_storage_configuration_update({"type": "memory"})
++        self.old.stop.assert_called_once_with()
++        self.assertIs(self.gateway._event_storage, self.gateway.event_storage_types["memory"].return_value)
++        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["storage"], {"type": "memory"})
++        self.gateway.send_attributes.assert_called_once_with({"storage_configuration": {"type": "memory"}})
+diff --git a/tests/unit/service/test_sqlite_ordered_batch.py b/tests/unit/service/test_sqlite_ordered_batch.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/service/test_sqlite_ordered_batch.py
+@@ -0,0 +1,81 @@
++"""A pack acknowledgement may only retire the prefix returned by the last read."""
++import logging
++import os
++import sqlite3
++from contextlib import closing
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from threading import Event
++from time import monotonic, sleep
++from unittest import TestCase
++
++from thingsboard_gateway.storage.sqlite.sqlite_event_storage import SQLiteEventStorage
++
++
++class TestSQLiteOrderedBatch(TestCase):
++    def setUp(self):
++        tmp = TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.path = Path(tmp.name) / "data.db"
++        logger = logging.getLogger(__name__)
++        logger.trace = logger.debug
++        self.store = SQLiteEventStorage(
++            {"data_file_path": tmp.name + os.sep, "max_read_records_count": 4},
++            logger, Event(),
++        )
++        self.reader = self.store._SQLiteEventStorage__read_database
++        self.addCleanup(self.stop_storage)
++
++    def stop_storage(self):
++        self.store.stop()
++        self.reader.join(timeout=5)
++        self.assertFalse(self.reader.is_alive())
++
++    def rows(self):
++        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
++            return db.execute("SELECT id, message FROM messages ORDER BY id").fetchall()
++
++    def enqueue(self, *values):
++        for value in values:
++            self.assertTrue(self.store.put(value))
++        deadline = monotonic() + 5
++        expected = list(enumerate(values, 1))
++        while self.rows() != expected:
++            if monotonic() >= deadline:
++                self.fail(f"Batch not committed: {self.rows()}")
++            sleep(0.02)
++
++    def test_limited_read_does_not_delete_unread_rows(self):
++        self.reader.settings.max_read_records_count = 2
++        self.reader.db.connection.execute("PRAGMA reverse_unordered_selects=ON")
++        self.enqueue("first", "second", "third", "fourth")
++        pack = self.store.get_event_pack()
++        self.store.event_pack_processing_done()
++        self.assertEqual((pack, self.rows()), (["first", "second"], [(3, "third"), (4, "fourth")]))
++
++    def test_empty_message_blocks_deletion_of_itself_and_later_rows(self):
++        self.enqueue("first", "", "third")
++        pack = self.store.get_event_pack()
++        self.store.event_pack_processing_done()
++        self.assertEqual((pack, self.rows()), (["first"], [(2, ""), (3, "third")]))
++        self.assertEqual(self.store.get_event_pack(), [])
++        self.assertEqual(self.rows(), [(2, ""), (3, "third")])
++
++    def test_shorter_retry_replaces_the_previous_delete_boundary(self):
++        # Read fresh SQL results when reducing the batch size between attempts.
++        self.reader.should_read = False
++        self.enqueue("first", "second", "third")
++        self.assertEqual(self.store.get_event_pack(), ["first", "second", "third"])
++        self.reader.settings.max_read_records_count = 1
++        self.assertEqual(self.store.get_event_pack(), ["first"])
++        self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [(2, "second"), (3, "third")])
++
++    def test_empty_retry_cannot_authorize_the_previous_batch(self):
++        self.reader.should_read = False
++        self.enqueue("first", "second")
++        self.assertEqual(self.store.get_event_pack(), ["first", "second"])
++        self.reader.settings.max_read_records_count = 0
++        self.assertEqual(self.store.get_event_pack(), [])
++        self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [(1, "first"), (2, "second")])
+diff --git a/tests/unit/service/test_sqlite_transactions.py b/tests/unit/service/test_sqlite_transactions.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/service/test_sqlite_transactions.py
+@@ -0,0 +1,606 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Exercise queue transaction boundaries against real temporary SQLite databases."""
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import closing
++import json
++from logging import Logger
++import os
++from pathlib import Path
++import sqlite3
++from tempfile import TemporaryDirectory
++from threading import Event, current_thread
++from time import monotonic, sleep
++from unittest import TestCase
++from unittest.mock import patch
++
++from thingsboard_gateway.storage.sqlite.database import Database
++from thingsboard_gateway.storage.sqlite.sqlite_event_storage import SQLiteEventStorage
++
++
++class TestSQLiteTransactions(TestCase):
++    def setUp(self):
++        folder = TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.path = Path(folder.name) / "data.db"
++        log = Logger("sqlite-test")
++        log.trace = log.debug
++        log.disabled = True
++        # Drive the actual writer one tick at a time for reproducible lock timing.
++        with patch.object(Database, "start"):
++            self.store = SQLiteEventStorage({"data_file_path": folder.name + os.sep,
++                                             "writing_batch_size": 2, "max_read_records_count": 2}, log, Event())
++        self.writer = self.store._SQLiteEventStorage__write_database
++        self.db = self.writer.db
++        self.addCleanup(self.db.close)
++        self.addCleanup(self.store.stop)
++        self.db.connection.execute("PRAGMA busy_timeout=1")
++        self.writer.process()  # Run the initial retention check before introducing faults.
++
++    def rows(self):
++        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as observer:
++            return observer.execute("SELECT id, message FROM messages ORDER BY id").fetchall()
++
++    def enqueue(self, *messages):
++        for msg in messages:
++            self.assertTrue(self.store.put(msg))
++        self.writer.process()
++
++    def defer_failure(self, operation):
++        # The statement succeeds, but the foreign key check fails only at COMMIT.
++        self.db.connection.executescript(f"""
++            CREATE TABLE parent(id INTEGER PRIMARY KEY);
++            CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
++            CREATE TRIGGER reject AFTER {operation} ON messages
++            BEGIN INSERT INTO child VALUES(1); END;
++        """)
++
++    def test_writer_lock_keeps_pending_batch_in_order(self):
++        with closing(sqlite3.connect(self.path)) as blocker:
++            blocker.execute("BEGIN IMMEDIATE")
++            self.enqueue("A", "B")
++            self.assertEqual(self.rows(), [])
++            self.assertFalse(self.db.connection.in_transaction)
++            self.assertEqual(self.store.len(), 2)
++            blocker.rollback()
++        self.enqueue("C", "D")
++        self.writer.process()
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B"), (3, "C"), (4, "D")])
++
++    def test_failed_writer_limits_new_admissions_and_recovers(self):
++        with closing(sqlite3.connect(self.path)) as blocker:
++            blocker.execute("BEGIN IMMEDIATE")
++            self.enqueue("A", "B")
++            self.assertTrue(self.store.put("C"))
++            self.assertTrue(self.store.put("D"))
++            self.assertFalse(self.store.put("E"))
++            self.assertEqual(self.store.len(), 4)
++            blocker.rollback()
++        self.writer.process()
++        for name in "EFGH":
++            self.assertTrue(self.store.put(name))
++        for _ in range(3):
++            self.writer.process()
++        self.assertEqual(self.rows(), list(enumerate("ABCDEFGH", 1)))
++
++    def test_rotation_rechecks_empty_after_writer_handoff(self):
++        self.enqueue("A", "B")
++        self.writer.should_read = False
++        self.writer.settings.size_limit = 0
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        probe = self.writer.database_has_records
++        injected = Event()
++
++        def write_after_empty_probe():
++            result = probe()
++            if result is False and not injected.is_set():
++                injected.set()
++                self.assertTrue(self.store.put("C"))
++                deadline = monotonic() + 4
++                while self.rows() != [(3, "C")]:
++                    if monotonic() >= deadline:
++                        self.fail("new row was not committed before file handoff")
++                    sleep(0.01)
++            return result
++
++        self.writer.start()
++        try:
++            with patch.object(self.writer, "database_has_records", write_after_empty_probe):
++                self.store.event_pack_processing_done()
++            self.assertTrue(injected.is_set())
++            self.assertIsNot(self.writer, self.store._SQLiteEventStorage__write_database)
++            self.assertTrue(self.path.exists(), "rotation discarded the file containing C")
++            self.assertEqual(self.rows(), [(3, "C")])
++            self.assertEqual(self.store.get_event_pack(), ["C"])
++            self.store.event_pack_processing_done()
++            self.assertFalse(self.path.exists())
++        finally:
++            writer = self.store._SQLiteEventStorage__write_database
++            self.store.stop()
++            for worker in {writer, self.writer}:
++                worker.join(5)
++                self.assertFalse(worker.is_alive())
++
++    def test_healthy_writer_handoff_does_not_reject_an_admission(self):
++        self.enqueue("A", "B")
++        self.writer.settings.size_limit = 0
++        opening, proceed, attempted = Event(), Event(), Event()
++        start = self.store._SQLiteEventStorage__start_write_database
++
++        def delayed_start(*args, **kwargs):
++            opening.set()
++            if not proceed.wait(4):
++                raise TimeoutError("handoff not released")
++            return start(*args, **kwargs)
++
++        def put():
++            attempted.set()
++            return self.store.put("C")
++
++        try:
++            with patch.object(self.store, "_SQLiteEventStorage__start_write_database", delayed_start), \
++                    ThreadPoolExecutor(2) as pool:
++                rotation = pool.submit(self.writer.process_file_limit)
++                self.assertTrue(opening.wait(3))
++                try:
++                    admission = pool.submit(put)
++                    self.assertTrue(attempted.wait(3))
++                finally:
++                    proceed.set()
++                self.assertTrue(rotation.result(timeout=3))
++                self.assertTrue(admission.result(timeout=3))
++        finally:
++            self.store.stop()
++            writer = self.store._SQLiteEventStorage__write_database
++            if writer is not self.writer:
++                writer.join(5)
++                self.assertFalse(writer.is_alive())
++
++    def test_partial_insert_is_rolled_back_before_retry(self):
++        self.db.connection.execute("""
++            CREATE TRIGGER reject BEFORE INSERT ON messages WHEN NEW.message='B'
++            BEGIN SELECT RAISE(FAIL, 'reject second insert'); END;
++        """)
++        self.enqueue("A", "B")
++        self.assertEqual(self.rows(), [])
++        self.assertEqual(self.store.get_event_pack(), [])
++        self.db.connection.execute("DROP TRIGGER reject")
++        self.writer.process()
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++
++    def test_failed_insert_commit_cannot_leak_or_rotate(self):
++        self.defer_failure("INSERT")
++        self.enqueue("A", "B")
++        self.assertEqual(self.rows(), [])
++        self.assertEqual(self.store.get_event_pack(), [])
++        self.assertFalse(self.db.connection.in_transaction)
++        self.writer.settings.size_limit = 0
++        with patch.object(self.writer, "_on_rotate_callback") as rotate:
++            self.writer.process_file_limit()
++            rotate.assert_not_called()
++            self.db.connection.execute("DROP TRIGGER reject")
++            self.writer.process()
++            self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++            self.writer.process_file_limit()
++            rotate.assert_called_once_with()
++
++    def test_delete_statement_failure_keeps_whole_pack(self):
++        self.enqueue("A", "B")
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        self.db.connection.execute("""
++            CREATE TRIGGER reject AFTER DELETE ON messages
++            BEGIN SELECT RAISE(FAIL, 'partial delete'); END;
++        """)
++        with self.assertRaises(sqlite3.DatabaseError):
++            self.store.event_pack_processing_done()
++        self.assertFalse(self.db.connection.in_transaction)
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        self.db.connection.execute("DROP TRIGGER reject")
++        self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [])
++
++    def test_commit_failure_does_not_expose_later_batch_or_count_success(self):
++        from tests.unit.service.test_gateway_batch_ack import A, B, Client, Publish, read_packs
++        payloads = [json.dumps(row) for row in (A, B)]
++        self.enqueue(*payloads)
++        self.enqueue("C", "D")
++        self.defer_failure("DELETE")
++        sink = Client([Publish(True), Publish(True)])
++        counts = read_packs(self.store, sink)
++        self.assertEqual([call[0] for call in sink.calls], ["A", "B"])
++        self.assertEqual(counts["platformMsgPushed"], 0)
++        self.assertFalse(self.db.connection.in_transaction)
++        self.assertEqual(self.store.get_event_pack(), payloads)
++        self.assertEqual(self.rows(), list(enumerate([*payloads, "C", "D"], 1)))
++        self.db.connection.execute("DROP TRIGGER reject")
++        counts = read_packs(self.store, Client([Publish(True), Publish(True)]))
++        self.assertEqual(counts["platformMsgPushed"], 2)
++        self.assertEqual(self.rows(), [(3, "C"), (4, "D")])
++
++    def test_reader_cannot_observe_pending_insert_before_rollback(self):
++        entered, release, reading = Event(), Event(), Event()
++
++        def pause_commit():
++            entered.set()
++            if not release.wait(3):
++                raise TimeoutError("test writer was not released")
++            return False
++
++        def read():
++            reading.set()
++            return self.store.get_event_pack()
++
++        with patch.object(self.db, "commit", side_effect=pause_commit), ThreadPoolExecutor(2) as pool:
++            writer = pool.submit(self.enqueue, "A", "B")
++            try:
++                self.assertTrue(entered.wait(3))
++                self.assertEqual(self.rows(), [])
++                reader = pool.submit(read)
++                self.assertTrue(reading.wait(3))
++            finally:
++                release.set()
++            writer.result(timeout=3)
++            self.assertEqual(reader.result(timeout=3), [])
++        self.assertFalse(self.db.connection.in_transaction)
++        self.writer.process()
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++
++    def test_failed_empty_probe_does_not_rotate_away_rows(self):
++        self.enqueue("A", "B")
++        self.store._database_files.append("data_next.db")
++        with patch.object(self.db, "execute_read", return_value=None), \
++                patch.object(self.store, "_SQLiteEventStorage__rotate_read_database") as rotate:
++            self.assertEqual(self.store.get_event_pack(), [])
++            rotate.assert_not_called()
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++
++    def test_stop_after_read_preserves_rows(self):
++        self.enqueue("A", "B")
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        self.store.stop()
++        self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++
++    def test_failed_start_never_accepts_messages(self):
++        for reason in ("open", "index"):
++            with self.subTest(reason=reason), TemporaryDirectory() as folder:
++                path = Path(folder) / "data.db"
++                if reason == "open":
++                    path.mkdir()  # A directory cannot be opened as a database.
++                else:
++                    with closing(sqlite3.connect(path)) as conn:
++                        conn.execute("CREATE TABLE idx_timestamp(value INTEGER)")
++                log = Logger("startup")
++                log.trace = log.debug
++                log.disabled = True
++                with self.assertRaises(sqlite3.DatabaseError):
++                    store = SQLiteEventStorage({"data_file_path": folder + os.sep}, log, Event())
++                    try:
++                        self.assertFalse(store.put("not-durable"))
++                    finally:
++                        store.stop()
++                        store._SQLiteEventStorage__write_database.join(5)
++
++    def test_prefetch_returning_after_ack_cannot_restore_deleted_head(self):
++        from tests.unit.service.test_gateway_batch_ack import A, B, Client, Publish, read_packs
++        payloads = [json.dumps(row) for row in (A, B)]
++        self.enqueue(*payloads)
++        self.writer.settings.max_read_records_count = 1
++        fetched, release, resumed = Event(), Event(), Event()
++        read, process = self.writer.read_data, self.writer.process
++
++        def delay_prefetch():
++            rows = read()
++            if current_thread() is self.writer and not fetched.is_set():
++                fetched.set()
++                if not release.wait(5):
++                    raise TimeoutError("prefetch was not released")
++            return rows
++
++        def after_prefetch():
++            resumed.set()
++            process()
++
++        sink = Client([Publish(True), Publish(True)])
++        with patch.object(self.writer, "read_data", delay_prefetch), \
++                patch.object(self.writer, "process", after_prefetch):
++            self.writer.start()
++            try:
++                self.assertTrue(fetched.wait(3))
++                self.assertEqual(read_packs(self.store, sink)["platformMsgPushed"], 1)
++                self.assertEqual(self.rows(), [(2, payloads[1])])
++                release.set()
++                self.assertTrue(resumed.wait(3))
++                counts = read_packs(self.store, sink)
++                self.assertEqual([call[0] for call in sink.calls], ["A", "B"])
++                self.assertEqual(counts["platformMsgPushed"], 1)
++                self.assertEqual(self.rows(), [])
++            finally:
++                release.set()
++                self.store.stop()
++                self.writer.join(5)
++                self.assertFalse(self.writer.is_alive())
++
++    def test_short_delete_is_not_an_acknowledgement(self):
++        self.enqueue("A", "B")
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        self.db.connection.execute("""
++            CREATE TRIGGER skip BEFORE DELETE ON messages WHEN OLD.message='B'
++            BEGIN SELECT RAISE(IGNORE); END;
++        """)
++        with self.assertRaises(sqlite3.DatabaseError):
++            self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++        self.db.connection.execute("DROP TRIGGER skip")
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [])
++
++    def test_cursor_never_fetches_uncommitted_tail(self):
++        self.enqueue("A", "B")
++        self.writer.settings.max_read_records_count = 4
++        selected, continue_read, committing, finish = Event(), Event(), Event(), Event()
++        execute_read = self.db.execute_read
++
++        def pause_cursor(*args):
++            cursor = execute_read(*args)
++            if "ORDER BY" in args[0]:
++                selected.set()
++                self.assertTrue(continue_read.wait(4))
++            return cursor
++
++        def pause_commit():
++            committing.set()
++            self.assertTrue(finish.wait(4))
++            return False
++
++        with patch.object(self.db, "execute_read", side_effect=pause_cursor), \
++                patch.object(self.db, "commit", side_effect=pause_commit), ThreadPoolExecutor(2) as pool:
++            future = pool.submit(self.writer.read_data)
++            try:
++                self.assertTrue(selected.wait(3))
++                writer = pool.submit(self.enqueue, "C", "D")
++                committing.wait(0.3)  # A protected cursor blocks the second transaction.
++                continue_read.set()
++                visible = [row["message"] for row in future.result(timeout=3)]
++            finally:
++                continue_read.set()
++                finish.set()
++            writer.result(timeout=3)
++        self.assertTrue(committing.is_set())
++        self.assertEqual(visible, ["A", "B"])
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++
++    def test_rollback_error_quarantines_connection(self):
++        self.enqueue("A", "B")
++        self.assertEqual(self.store.get_event_pack(), ["A", "B"])
++        with patch.object(self.db, "commit", return_value=False), \
++                patch.object(self.db, "rollback", side_effect=sqlite3.DatabaseError("cannot roll back")):
++            with self.assertRaises(sqlite3.DatabaseError):
++                self.store.event_pack_processing_done()
++        self.assertEqual(self.rows(), [(1, "A"), (2, "B")])
++        self.assertFalse(self.store.put("C"))
++        self.assertEqual(self.store.get_event_pack(), [])
++
++
++class TestSQLitePlannedStop(TestCase):
++    def setUp(self):
++        folder = TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.path = Path(folder.name) / "data.db"
++        self.log = Logger("sqlite-planned-stop")
++        self.log.trace = self.log.debug
++        self.global_stop = Event()
++        self.config = {"data_file_path": folder.name + os.sep, "writing_batch_size": 3}
++        self.store = SQLiteEventStorage(self.config, self.log, self.global_stop)
++        self.writer = self.store._SQLiteEventStorage__write_database
++        self.addCleanup(self.store.stop)
++
++    def rows(self):
++        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as observer:
++            return [row[0] for row in observer.execute("SELECT message FROM messages ORDER BY id")]
++
++    def test_immediate_stop_preserves_admissions_in_order_across_restart(self):
++        expected = list("ABCDEFGH")
++        for item in expected:
++            self.assertTrue(self.store.put(item))
++        self.global_stop.set()  # The gateway sets this before stopping storage.
++        result = self.store.stop()
++        self.writer.join(5)
++        self.assertEqual(self.rows(), expected)
++        self.assertTrue(result)
++        self.assertFalse(self.writer.is_alive())
++        self.assertEqual(self.store.uncommitted_count, 0)
++        self.assertFalse(self.store.put("late"))
++        self.assertTrue(self.store.stop())
++        reopened = SQLiteEventStorage(self.config, self.log, Event())
++        try:
++            self.assertEqual(reopened.get_event_pack(), expected)
++            self.assertTrue(reopened.put("I"))
++        finally:
++            reopened.stop()
++        self.assertEqual(self.rows(), expected + ["I"])
++
++
++    def test_stop_waits_for_dequeued_but_uncommitted_records(self):
++        started, resume = Event(), Event()
++        commit = self.writer.db.commit
++
++        def hold_insert():
++            if self.writer.pending_count:
++                started.set()
++                if not resume.wait(3):
++                    raise TimeoutError("test did not release writer")
++            return commit()
++
++        with patch.object(self.writer.db, "commit", hold_insert), ThreadPoolExecutor(1) as pool:
++            for msg in "ABC":
++                self.assertTrue(self.store.put(msg))
++            try:
++                self.assertTrue(started.wait(2))
++                self.assertTrue(self.store.write_queue.empty())
++                self.assertEqual(self.rows(), [])
++                stopping = pool.submit(self.store.stop)
++                self.assertTrue(self.store.stopped.wait(2))
++                self.assertFalse(self.store.put("after close"))
++                self.assertFalse(stopping.done())
++            finally:
++                resume.set()
++            self.assertTrue(stopping.result(timeout=3))
++        self.assertEqual(self.rows(), list("ABC"))
++        self.assertFalse(self.writer.is_alive())
++
++    def test_stop_retries_until_short_lock_is_released(self):
++        with closing(sqlite3.connect(self.path)) as blocker, ThreadPoolExecutor(1) as pool:
++            blocker.execute("BEGIN IMMEDIATE")
++            for msg in "ABCDEF":
++                self.assertTrue(self.store.put(msg))
++            stopping = pool.submit(self.store.stop)
++            try:
++                self.assertTrue(self.store.stopped.wait(2))
++                sleep(0.45)
++                self.assertFalse(stopping.done())
++                self.assertFalse(self.store.put("after close"))
++            finally:
++                blocker.rollback()
++            self.assertTrue(stopping.result(timeout=3))
++        self.assertEqual(self.rows(), list("ABCDEF"))
++        self.assertFalse(self.writer.is_alive())
++
++    def test_unreleased_lock_has_bounded_stop_and_reports_both_pending_and_queued(self):
++        self.store._SQLiteEventStorage__join_thread_timeout = 1.5
++        with closing(sqlite3.connect(self.path)) as blocker:
++            blocker.execute("BEGIN IMMEDIATE")
++            for msg in "ABCDE":
++                self.assertTrue(self.store.put(msg))
++            before = monotonic()
++            with self.assertLogs(self.log, level="WARNING") as records:
++                self.assertIs(self.store.stop(), False)
++            self.assertLess(monotonic() - before, 2.5)
++            self.assertFalse(self.writer.is_alive())
++            self.assertEqual(self.rows(), [])
++            self.assertEqual(self.store.uncommitted_count, 5)
++            self.assertIn("5 uncommitted", " ".join(records.output))
++            self.assertFalse(self.store.put("after close"))
++
++    def test_stop_keeps_original_rows_when_write_storage_fails(self):
++        self.store._SQLiteEventStorage__join_thread_timeout = 1.5
++        for msg in "ABC":
++            self.assertTrue(self.store.put(msg))
++        deadline = monotonic() + 3
++        while self.rows() != list("ABC"):
++            if monotonic() >= deadline:
++                self.fail("initial batch not persisted")
++            sleep(0.02)
++        with patch.object(self.writer.db, "execute_many_write",
++                          side_effect=sqlite3.OperationalError("disk I/O error")):
++            self.assertTrue(self.store.put("D"))
++            with self.assertLogs(self.log, level="WARNING"):
++                self.assertIs(self.store.stop(), False)
++        self.assertFalse(self.writer.is_alive())
++        self.assertEqual(self.store.uncommitted_count, 1)
++        self.assertEqual(self.rows(), list("ABC"))
++
++
++    def test_stop_reentered_while_tracing_an_admission_rejects_it(self):
++        self.store._SQLiteEventStorage__join_thread_timeout = 1.5
++        results = []
++
++        def nested_stop(*args):
++            if current_thread() is caller and not results:
++                results.append(self.store.stop())
++
++        caller = current_thread()
++        with patch.object(self.log, "trace", nested_stop):
++            self.assertFalse(self.store.put("late"))
++        self.assertEqual(results, [True])
++        self.assertFalse(self.writer.is_alive())
++        self.assertEqual(self.store.uncommitted_count, 0)
++        self.assertEqual(self.rows(), [])
++
++    def test_writer_does_not_join_itself_during_stop(self):
++        results = []
++        execute = self.writer.db.execute_many_write
++
++        def nested_stop(*args):
++            results.append(self.store.stop())
++            return execute(*args)
++
++        with patch.object(self.writer.db, "execute_many_write", nested_stop):
++            self.assertTrue(self.store.put("A"))
++            self.assertTrue(self.store.stopped.wait(2))
++            self.writer.join(2)
++        self.assertFalse(self.writer.is_alive())
++        self.assertEqual(results, [False])
++        self.assertTrue(self.store.stop())
++        self.assertEqual(self.rows(), ["A"])
++
++    def test_write_wait_respects_shorter_values_and_restores_original(self):
++        conn = self.writer.db.connection
++        execute = self.writer.db.execute_many_write
++        attempts = []
++
++        def observed(*args):
++            attempts.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
++            return execute(*args)
++
++        with patch.object(self.writer.db, "execute_many_write", observed):
++            for limit, batch in ((15, "ABC"), (15000, "DEF")):
++                with self.writer.db.lock:
++                    conn.execute(f"PRAGMA busy_timeout={limit}")
++                for msg in batch:
++                    self.assertTrue(self.store.put(msg))
++                deadline = monotonic() + 2
++                while batch[-1] not in self.rows():
++                    if monotonic() >= deadline:
++                        self.fail("batch did not commit")
++                    sleep(0.02)
++                with self.writer.db.lock:
++                    self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], limit)
++        self.assertEqual(attempts, [15, 200])
++        self.assertEqual(self.rows(), list("ABCDEF"))
++
++
++    def test_stop_waits_for_handoff_and_drains_the_new_writer(self):
++        self.writer.settings.size_limit = 0
++        opening, proceed = Event(), Event()
++        start = self.store._SQLiteEventStorage__start_write_database
++        rotate = self.writer._on_rotate_callback
++
++        def rotate_with_tail():
++            # The previous writer holds the rotation lock; the new one must
++            # commit this admitted tail even if stop arrives before start.
++            self.assertTrue(self.store.put("A"))
++            rotate()
++
++        def paused_start(*args, **kwargs):
++            opening.set()
++            if not proceed.wait(3):
++                raise TimeoutError("handoff not released")
++            start(*args, **kwargs)
++
++        with patch.object(self.writer, "_on_rotate_callback", rotate_with_tail), \
++                patch.object(self.store, "_SQLiteEventStorage__start_write_database", paused_start), \
++                ThreadPoolExecutor(2) as pool:
++            rotation = pool.submit(self.writer.process_file_limit)
++            try:
++                self.assertTrue(opening.wait(2))
++                stopping = pool.submit(self.store.stop)
++                deadline = monotonic() + 2
++                while not self.store._SQLiteEventStorage__stopping:
++                    if monotonic() >= deadline:
++                        self.fail("stop did not close admission")
++                    sleep(0.01)
++                self.assertFalse(stopping.done())
++                self.assertFalse(self.store.put("late"))
++            finally:
++                proceed.set()
++            self.assertTrue(rotation.result(timeout=3))
++            self.assertTrue(stopping.result(timeout=3))
++        successor = self.store._SQLiteEventStorage__write_database
++        self.assertIsNot(successor, self.writer)
++        self.assertFalse(self.writer.is_alive())
++        self.assertFalse(successor.is_alive())
++        self.assertEqual(self.rows(), [])
++        self.path = Path(successor.settings.data_file_path)
++        self.assertEqual(self.rows(), ["A"])
+diff --git a/tests/unit/service/test_sqlite_worker_latency.py b/tests/unit/service/test_sqlite_worker_latency.py
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/service/test_sqlite_worker_latency.py
+@@ -0,0 +1,105 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Guard wake-up, partial batches and the read-only worker's idle path."""
++from contextlib import closing
++from logging import Logger
++import os
++from pathlib import Path
++from queue import Queue
++import sqlite3
++from tempfile import TemporaryDirectory
++from threading import Event
++from time import perf_counter as monotonic, sleep
++from unittest import TestCase
++
++from thingsboard_gateway.storage.sqlite.database import Database
++from thingsboard_gateway.storage.sqlite.sqlite_event_storage import SQLiteEventStorage
++from thingsboard_gateway.storage.sqlite.storage_settings import StorageSettings
++
++
++class TestSQLiteWorkerLatency(TestCase):
++    def setUp(self):
++        folder = TemporaryDirectory()
++        self.addCleanup(folder.cleanup)
++        self.folder = folder.name
++        self.path = Path(self.folder) / "data.db"
++        self.log = Logger("queue-timing")
++        self.log.trace = self.log.debug
++        self.log.disabled = True
++
++    def start_store(self, batch_size):
++        store = SQLiteEventStorage({"data_file_path": self.folder + os.sep,
++                                    "writing_batch_size": batch_size}, self.log, Event())
++        self.addCleanup(store.stop)
++        return store
++
++    def test_partial_batch_wakes_idle_writer_and_still_groups_nearby_messages(self):
++        store = self.start_store(16)
++        writer = store._SQLiteEventStorage__write_database
++        transactions = []
++        with writer.db.lock:
++            writer.db.connection.set_trace_callback(
++                lambda sql: transactions.append(sql) if sql.startswith(("INSERT", "COMMIT")) else None)
++        times = []
++        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as observer:
++            for i in range(3):
++                sleep(0.23)
++                start = monotonic()
++                self.assertTrue(store.put(str(i)))
++                sleep(0.004)
++                self.assertTrue(store.put(str(i) + "b"))
++                deadline = start + 2
++                while observer.execute("SELECT count(*) FROM messages").fetchone()[0] != 2:
++                    if monotonic() >= deadline:
++                        self.fail("partial batch did not commit")
++                    sleep(0.002)
++                times.append(monotonic() - start)
++                self.assertEqual(store.get_event_pack(), [str(i), str(i) + "b"])
++                self.assertEqual(transactions.count("COMMIT"), 1)
++                store.event_pack_processing_done()
++                transactions.clear()
++        # Even with scheduler jitter we should beat the old mandatory 100 ms collection
++        # delay at least once. Tail latency belongs in the separate repeated benchmark.
++        self.assertLess(min(times), 0.095, times)
++
++    def test_full_batch_is_not_split_and_stop_drains_tail(self):
++        store = self.start_store(4)
++        writer = store._SQLiteEventStorage__write_database
++        statements = []
++        with writer.db.lock:
++            writer.db.connection.set_trace_callback(statements.append)
++        with writer._rotation_lock:
++            for item in "ABCDEFGHI":
++                self.assertTrue(store.put(item))
++        self.assertTrue(store.stop())
++        self.assertEqual(statements.count("COMMIT"), 3)
++        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as observer:
++            self.assertEqual([x[0] for x in observer.execute("SELECT message FROM messages ORDER BY id")],
++                             list("ABCDEFGHI"))
++
++    def test_reader_does_not_spin_on_another_writers_backlog(self):
++        queue = Queue()
++        queue.put("pending")
++        settings = StorageSettings({"data_file_path": str(self.path)})
++        reader = Database(settings, queue, self.log, Event(), should_write=False)
++        excessive = Event()
++        calls = 0
++        original = reader._Database__prefetch
++
++        def count_cycles():
++            nonlocal calls
++            original()
++            calls += 1
++            if calls >= 12:
++                excessive.set()
++                reader.close_db()
++
++        reader._Database__prefetch = count_cycles
++        reader.start()
++        try:
++            self.assertFalse(excessive.wait(0.45), f"reader looped {calls} times")
++            self.assertGreaterEqual(calls, 1)
++            self.assertEqual(queue.qsize(), 1)
++        finally:
++            reader.close_db()
++            reader.join(2)
++            self.assertFalse(reader.is_alive())
+diff --git a/thingsboard_gateway/gateway/entities/converted_data.py b/thingsboard_gateway/gateway/entities/converted_data.py
+--- a/thingsboard_gateway/gateway/entities/converted_data.py
++++ b/thingsboard_gateway/gateway/entities/converted_data.py
+@@ -30,7 +30,8 @@
+     ts_check = False
+
+     for original_key, value in entries.items():
+-        entry_size = TBUtility.get_data_size({original_key.key: value}) + 1
++        key = original_key.key if isinstance(original_key, DatapointKey) else original_key
++        entry_size = TBUtility.get_data_size({key: value}) + 1
+         if ts is not None and not ts_check:
+             entry_size += ts_size
+             ts_check = True
+@@ -201,10 +202,10 @@
+                                                                  max_data_size - current_data_size,
+                                                                  available_data_size)
+                 for data_chunk, chunk_size in split_attributes_and_sizes:
+-                    if current_data_size + chunk_size >= max_data_size:
++                    if current_data.attributes and current_data_size + chunk_size >= max_data_size:
+                         converted_objects.append(current_data)
+                         current_data = ConvertedData(self.device_name, self.device_type, self.metadata)
+-                        current_data_size = general_info_bytes_size + chunk_size
++                        current_data_size = general_info_bytes_size
+                     current_data.add_to_attributes(data_chunk)
+                     current_data_size += chunk_size
+
+@@ -226,7 +227,10 @@
+                                                                 ts_data_size)
+                 for telemetry_chunk, chunk_size in split_telemetry_and_sizes:
+
+-                    if current_data_size + chunk_size > max_data_size:
++                    # An indivisible first value can exceed the budget. Keep
++                    # the value intact without putting an empty record ahead of it.
++                    if ((current_data.telemetry or current_data.attributes)
++                            and current_data_size + chunk_size > max_data_size):
+                         converted_objects.append(current_data)
+                         current_data = ConvertedData(self.device_name, self.device_type, self.metadata)
+                         current_data_size = general_info_bytes_size
+diff --git a/thingsboard_gateway/gateway/tb_client.py b/thingsboard_gateway/gateway/tb_client.py
+--- a/thingsboard_gateway/gateway/tb_client.py
++++ b/thingsboard_gateway/gateway/tb_client.py
+@@ -55,6 +55,19 @@
+         import tb_device_mqtt
+
+ tb_device_mqtt.DEFAULT_TIMEOUT = 3
++
++
++class _GatewayMqttClient(TBGatewayMqttClient):
++    def _wait_for_rate_limit_released(self, timeout, message_rate_limit, dp_rate_limit=None, amount=None):
++        # SDK 1.13.13 supplies amount only for individual publish parts. It
++        # discards a timed-out part's return value and can report just the
++        # successful prefix. Propagate the failure out of the publish call.
++        if amount is None:
++            return super()._wait_for_rate_limit_released(timeout, message_rate_limit, dp_rate_limit)
++        result = super()._wait_for_rate_limit_released(timeout, message_rate_limit, dp_rate_limit, amount=amount)
++        if result:
++            raise TimeoutError("MQTT publish part was not submitted before timeout or shutdown")
++        return result
+
+
+ class TBClient(threading.Thread):
+@@ -79,6 +92,7 @@
+         self.__username = None
+         self.__password = None
+         self.__is_connected = False
++        self.connection_generation = 0
+         self.__stopped = False
+         self.__stop_event = threading.Event()
+         self.__paused = False
+@@ -238,13 +252,13 @@
+         rate_limits_config = self.__get_rate_limit_config()
+
+         if rate_limits_config:
+-            self.client = TBGatewayMqttClient(self.__host, self.__port, self.__username, self.__password, self,
+-                                              quality_of_service=self.__default_quality_of_service,
+-                                              client_id=self.__client_id, **rate_limits_config)
++            self.client = _GatewayMqttClient(self.__host, self.__port, self.__username, self.__password, self,
++                                             quality_of_service=self.__default_quality_of_service,
++                                             client_id=self.__client_id, **rate_limits_config)
+         else:
+-            self.client = TBGatewayMqttClient(self.__host, self.__port, self.__username, self.__password, self,
+-                                              quality_of_service=self.__default_quality_of_service,
+-                                              client_id=self.__client_id)
++            self.client = _GatewayMqttClient(self.__host, self.__port, self.__username, self.__password, self,
++                                             quality_of_service=self.__default_quality_of_service,
++                                             client_id=self.__client_id)
+
+         self.__ca_cert = self.__get_path_to_cert(credentials.get("caCert")) \
+             if credentials.get("caCert") is not None else None
+@@ -382,6 +396,8 @@
+             self.__logger.debug('MQTT client %r connected to platform', str(client))
+             if ((isinstance(result_code, int) and result_code == 0) or
+                     (hasattr(result_code, 'value') and result_code.value == 0)):
++                # A reconnect can complete while the sender is waiting for a publish.
++                self.connection_generation += 1
+                 self.__is_connected = True
+                 if self.__initial_connection_done:
+                     self.client.rate_limits_received = True  # Added to avoid stuck on reconnect, if rate limits reached,
+diff --git a/thingsboard_gateway/gateway/tb_gateway_service.py b/thingsboard_gateway/gateway/tb_gateway_service.py
+--- a/thingsboard_gateway/gateway/tb_gateway_service.py
++++ b/thingsboard_gateway/gateway/tb_gateway_service.py
+@@ -293,7 +293,13 @@
+                 self.__stop_gateway()
+                 break
+
++        if self.__restart_done is not None:
++            self.__restart_done.wait()
++            if self.__restart_failed:
++                raise SystemExit(1)
++
+     def __init_variables(self):
++        self.__restart_done = None
+         self.stopped = False
+         self.stop_event = Event()
+         self.__device_filter_config = None
+@@ -327,7 +333,6 @@
+         self.__grpc_connectors = {}
+         self._default_connectors = DEFAULT_CONNECTORS
+
+-        self._published_events = SimpleQueue()
+         self.__rpc_processing_queue = SimpleQueue()
+         self.__rpc_to_devices_queue = SimpleQueue()
+         self.__async_device_actions_queue = SimpleQueue()
+@@ -583,9 +588,6 @@
+         except Exception as e:
+             log.error("Error in main loop: %s", exc_info=e)
+             self.__stop_gateway()
+-            self.__close_connectors()
+-            log.info("The gateway has been stopped.")
+-            self.tb_client.stop()
+
+     def __close_connectors(self):
+         for current_connector in self.available_connectors_by_id:
+@@ -618,12 +620,17 @@
+         if os.path.exists("/tmp/gateway"):
+             os.remove("/tmp/gateway")
+         self.__close_connectors()
++        complete = True
+         if hasattr(self, "_event_storage") and self._event_storage is not None:
+-            self._event_storage.stop()
+-        log.info("The gateway has been stopped.")
++            # Memory and file storage have a legacy stop() with no return value.
++            complete = self._event_storage.stop() is not False
++            if not complete:
++                log.error("Storage stop incomplete; uncommitted=%s, saved for restart=%s.",
++                          getattr(self._event_storage, "uncommitted_count", "unknown"),
++                          getattr(self._event_storage, "handoff_count", "unknown"))
+         if hasattr(self, 'remote_handler'):
+             self.remote_handler.deactivate()
+-        if hasattr(self, "_TBGatewayService__messages_confirmation_executor") is not None:
++        if getattr(self, "_TBGatewayService__messages_confirmation_executor", None) is not None:
+             self.__messages_confirmation_executor.shutdown(wait=True, cancel_futures=True)
+         if hasattr(self, "tb_client") and self.tb_client is not None:
+             self.tb_client.disconnect()
+@@ -633,6 +640,10 @@
+         for logger in logging.Logger.manager.loggerDict:
+             if isinstance(logger, TbLogger):
+                 logger.stop()
++
++        if complete:
++            log.info("The gateway has been stopped.")
++        return complete
+
+     def __init_remote_configuration(self, force=False):
+         remote_configuration_enabled = self.__config["thingsboard"].get("remoteConfiguration")
+@@ -1435,12 +1446,10 @@
+     #     return current_data_pack_size
+
+     def __read_data_from_storage(self):
+-        devices_data_in_event_pack = {}
+         global log
+         log.debug("Send data Thread has been started successfully.")
+         log.debug("Maximal size of the client message queue is: %r",
+                   self.tb_client.client._client._max_queued_messages) # noqa pylint: disable=protected-access
+-        current_event_pack_data_size = 0
+         logger_get_time = 0
+
+         while not self.stopped:
+@@ -1448,13 +1457,17 @@
+                 if monotonic() - logger_get_time > 60:
+                     log = logging.getLogger('service')
+                     logger_get_time = monotonic()
+-                if self.tb_client.is_connected():
++                client = self.tb_client
++                if client.is_connected():
+                     events = []
++                    storage = self._event_storage
+
+                     if self.__remote_configurator is None or not self.__remote_configurator.in_process:
+-                        events = self._event_storage.get_event_pack()
++                        events = storage.get_event_pack()
+
+                     if events:
++                        # Aggregation and publish results belong to this attempt only.
++                        devices_data_in_event_pack = {}
+                         events_len = len(events)
+                         StatisticsService.add_count('storageMsgPulled', count=events_len)
+
+@@ -1466,12 +1479,9 @@
+                             log.debug("Retrieved %r events from the storage.", events_len)
+                         start_pack_processing = time()
+                         for event in events:
+-                            try:
+-                                current_event = loads(event)
+-                            except Exception as e:
+-                                log.error("Error while processing event from the storage, it will be skipped.",
+-                                          exc_info=e)
+-                                continue
++                            current_event = loads(event)
++                            if not current_event.get("telemetry") and not current_event.get("attributes"):
++                                raise ValueError("Storage record has no telemetry or attributes")
+
+                             if not devices_data_in_event_pack.get(current_event["deviceName"]): # noqa
+                                 devices_data_in_event_pack[current_event["deviceName"]] = {"telemetry": [],
+@@ -1519,10 +1529,25 @@
+                         log.debug("Telemetry dp count: %r and attributes dp count: %r. Counting took: %r milliseconds.",  # noqa
+                                   telemetry_dp_count, attribute_dp_count, int((time() - start_pack_processing)*1000))  # noqa
+                         if devices_data_in_event_pack:
+-                            if not self.tb_client.is_connected():
++                            mqtt = client.client
++                            generation = getattr(client, 'connection_generation', None)
++                            # The four send methods pass this value explicitly to the SDK.
++                            qos = self.quality_of_service
++                            if qos not in (0, 1):
++                                raise ValueError("Unsupported publish QoS")
++
++                            def ready():
++                                return (not self.stopped and storage is self._event_storage
++                                        and client is self.tb_client and mqtt is client.client
++                                        and client.is_connected() and qos == self.quality_of_service
++                                        and generation == getattr(client, 'connection_generation', None)
++                                        and (self.__remote_configurator is None
++                                             or not self.__remote_configurator.in_process))
++
++                            while self.__rpc_reply_sent and ready():
++                                self.stop_event.wait(0.01)
++                            if not ready():
+                                 continue
+-                            while self.__rpc_reply_sent:
+-                                self.stop_event.wait(0.01)
+                             if self.__latency_debug_mode and events_len > 100:
+                                 pack_processing_time = int((time() - start_pack_processing) * 1000)
+                                 average_event_processing_time = (pack_processing_time / events_len)
+@@ -1535,23 +1560,19 @@
+                                           pack_processing_time,
+                                           average_event_processing_time_str) # noqa
+
+-                            self.__send_data(devices_data_in_event_pack) # noqa
+-                            current_event_pack_data_size = 0
+-
+-                        if self.tb_client.is_connected() and (
+-                                self.__remote_configurator is None or not self.__remote_configurator.in_process):
+-
+-                            success = self.__handle_published_events()
+-
+-                            if success and self.tb_client.is_connected():
+-                                self._event_storage.event_pack_processing_done()
+-                                del devices_data_in_event_pack
+-                                devices_data_in_event_pack = {}
++                            # Multiple records can merge into one call, and one device can
++                            # require both an attribute and a telemetry publication.
++                            expected = sum(bool(data[key]) for data in devices_data_in_event_pack.values()
++                                           for key in ("attributes", "telemetry"))
++                            published = self.__send_data(devices_data_in_event_pack, ready=ready)
++                            if (ready() and self.__handle_published_events(published, expected, qos)
++                                    and ready()):
++                                storage.event_pack_processing_done()
+                                 StatisticsService.add_count('platformTsProduced', count=telemetry_dp_count)
+                                 StatisticsService.add_count('platformAttrProduced', count=attribute_dp_count)
+-                                StatisticsService.add_count('platformMsgPushed', count=len(events))
+-                        else:
+-                            continue
++                                StatisticsService.add_count('platformMsgPushed', count=events_len)
++                            else:
++                                self.stop_event.wait(self.__min_pack_send_delay_ms)
+                     else:
+                         self.stop_event.wait(self.__min_pack_send_delay_ms)
+                 else:
+@@ -1561,76 +1582,68 @@
+                 self.stop_event.wait(1)
+         log.info("Send data Thread has been stopped successfully.")
+
+-    def __handle_published_events(self):
+-        events = []
+-
+-        while not self._published_events.empty() and not self.stopped:
+-            try:
+-                events.append(self._published_events.get_nowait())
+-            except Empty:
+-                break
+-
+-        if not events:
++    def __handle_published_events(self, events, expected, qos):
++        if not events or len(events) != expected:
+             return False
+
+-        futures = []
++        # A stopped SDK can return an empty result or an unassigned message.
++        # Neither can cover a planned publication. A receipt is usable only once.
++        seen = set()
++        for event in events:
++            parts = getattr(event, 'message_info', event)
++            if not isinstance(parts, list):
++                parts = [parts]
++            if not parts:
++                return False
++            for part in parts:
++                if part is None or getattr(part, 'mid', 0) is None or id(part) in seen:
++                    return False
++                seen.add(id(part))
++
++        if qos == 0:
++            # Best effort: check immediate submission status, never wait for PUBACK.
++            return all(self.__process_published_event(event, wait=False) for event in events)
++
++        results = list(self.__messages_confirmation_executor.map(self.__process_published_event, events))
++        return len(results) == expected and all(results)
++
++    @staticmethod
++    def __process_published_event(event, wait=True):
+         try:
+-            if self.tb_client.is_connected() and (self.__remote_configurator is None or
+-                                                  not self.__remote_configurator.in_process):
+-                qos = self.tb_client.client.quality_of_service
+-                if qos == 1:
+-                    futures = list(self.__messages_confirmation_executor.map(self.__process_published_event, events))
+-
+-            event_num = 0
+-            for success in futures:
+-                event_num += 1
+-                if event_num % 100 == 0:
+-                    log.debug("Confirming %i event sent to ThingsBoard", event_num)
+-                if not success:
+-                    return False
+-
+-            return True
+-        except Exception:  # noqa
+-            log.debug("Error while sending data to ThingsBoard, it will be resent.")
+-            return False
+-
+-    @staticmethod
+-    def __process_published_event(event):
+-        try:
+-            return event.get() == event.TB_ERR_SUCCESS
+-        except RuntimeError as e:
+-            log.error("Error while sending data to ThingsBoard, it will be resent.", exc_info=e)
+-            return False
++            status = event.get() if wait else event.rc()
++            if isinstance(status, bool) or status != event.TB_ERR_SUCCESS:
++                return False
++            # TBPublishInfo.get() may return rc=0 after a timed wait. Check
++            # completion of every underlying publish, including split payloads.
++            if not wait or not hasattr(event, 'message_info'):
++                return True
++            parts = event.message_info
++            if not isinstance(parts, list):
++                parts = [parts]
++            return bool(parts) and all(part.is_published() for part in parts)
+         except Exception as e:
+             log.error("Error while sending data to ThingsBoard, it will be resent.", exc_info=e)
+             return False
+
+     @CollectAllSentTBBytesStatistics(start_stat_type='allBytesSentToTB')
+-    def __send_data(self, devices_data_in_event_pack):
+-        try:
+-            for device in devices_data_in_event_pack:
+-                final_device_name = device if self.__renamed_devices.get(device) is None else self.__renamed_devices[
+-                    device]
+-
+-                if devices_data_in_event_pack[device].get("attributes"):
+-                    if device == self.name or device == "currentThingsBoardGateway":
+-                        self._published_events.put(
+-                            self.send_attributes(devices_data_in_event_pack[device]["attributes"]))
+-                    else:
+-                        self._published_events.put(self.gw_send_attributes(final_device_name,
+-                                                                           devices_data_in_event_pack[
+-                                                                               device]["attributes"]))
+-                if devices_data_in_event_pack[device].get("telemetry"):
+-                    if device == self.name or device == "currentThingsBoardGateway":
+-                        self._published_events.put(
+-                            self.send_telemetry(devices_data_in_event_pack[device]["telemetry"]))
+-                    else:
+-                        self._published_events.put(self.gw_send_telemetry(final_device_name,
+-                                                                          devices_data_in_event_pack[
+-                                                                              device]["telemetry"]))
+-                devices_data_in_event_pack[device] = {"telemetry": [], "attributes": {}}
+-        except Exception as e:
+-            log.error("Error while sending data to ThingsBoard, it will be resent.", exc_info=e)
++    def __send_data(self, devices_data_in_event_pack, *, ready):
++        events = []
++        for device, data in devices_data_in_event_pack.items():
++            final_device_name = self.__renamed_devices.get(device)
++            if final_device_name is None:
++                final_device_name = device
++            gateway = device == self.name or device == "currentThingsBoardGateway"
++            if data["attributes"]:
++                if not ready():
++                    return events
++                events.append(self.send_attributes(data["attributes"]) if gateway
++                              else self.gw_send_attributes(final_device_name, data["attributes"]))
++            if data["telemetry"]:
++                if not ready():
++                    return events
++                events.append(self.send_telemetry(data["telemetry"]) if gateway
++                              else self.gw_send_telemetry(final_device_name, data["telemetry"]))
++        return events
+
+     @CountMessage('msgsReceivedFromPlatform')
+     def _rpc_request_handler(self, request_id, content):
+@@ -2256,38 +2269,35 @@
+         return self.name
+
+     def restart_program(self, *args):
+-
+-        current_script = os.path.abspath(argv[0])
+-        new_args = [executable, current_script] + argv[1:]
+-
+-        if platform_system() == 'Windows':
+-            try:
+-                self.stop_event.set()
++        # The RPC watcher is a daemon. Keep the main loop alive until the old
++        # storage is closed and the replacement has actually been started.
++        if self.stopped:
++            return
++        self.__restart_done = Event()
++        self.__restart_failed = True
++        try:
++            current_script = os.path.abspath(argv[0])
++            new_args = [executable, current_script] + argv[1:]
++            if not self.__stop_gateway():
++                log.error("Restart cancelled: event storage did not finish shutdown.")
++                raise SystemExit(1)
++
++            if platform_system() == 'Windows':
+                 si = subprocess.STARTUPINFO()
+-
+                 si.dwFlags |= subprocess.STARTF_USESTDHANDLES
+-
+                 si.hStdInput = stdin.fileno()
+                 si.hStdOutput = stdout.fileno()
+                 si.hStdError = stderr.fileno()
+-
+-                subprocess.Popen(new_args,
+-                                 stdin=stdin,
+-                                 stdout=stdout,
+-                                 stderr=stderr,
+-                                 creationflags=0,
+-                                 startupinfo=si)
+-                self.__stop_gateway()
+-                exit(0)
+-            except Exception as e:
+-                print(f"Error restarting on Windows: {e}")
+-                exit(1)
+-        else:
+-            try:
+-                os.execv(executable, new_args)
+-            except Exception as e:
+-                print(f"Error restarting on Unix: {e}")
+-                exit(1)
++                subprocess.Popen(new_args, stdin=stdin, stdout=stdout, stderr=stderr,
++                                 creationflags=0, startupinfo=si)
++                self.__restart_failed = False
++                raise SystemExit(0)
++            os.execv(executable, new_args)
++        except Exception as exc:
++            log.error("Gateway restart failed (%s).", type(exc).__name__)
++            raise SystemExit(1) from exc
++        finally:
++            self.__restart_done.set()
+
+     # GETTERS --------------------
+     def get_max_payload_size_bytes(self):
+diff --git a/thingsboard_gateway/storage/sqlite/database.py b/thingsboard_gateway/storage/sqlite/database.py
+--- a/thingsboard_gateway/storage/sqlite/database.py
++++ b/thingsboard_gateway/storage/sqlite/database.py
+@@ -14,14 +14,15 @@
+
+ from os.path import dirname, getsize, exists
+ from sqlite3 import DatabaseError, ProgrammingError, InterfaceError, OperationalError
+-from time import sleep, monotonic, time
++from time import monotonic, time
+ from logging import getLogger
+ from threading import Event, Thread, Lock
+ from queue import Queue, Empty
+ import datetime
+-from typing import Callable
+-
+-from thingsboard_gateway.storage.sqlite.database_connector import DatabaseConnector
++from typing import Callable, Optional
++
++from thingsboard_gateway.storage.sqlite import handoff
++from thingsboard_gateway.storage.sqlite.database_connector import BatchRolledBack, DatabaseConnector
+ from thingsboard_gateway.storage.sqlite.storage_settings import StorageSettings
+
+
+@@ -33,6 +34,11 @@
+     - Deleting old records based on timestamp
+     - Using PRIMARY KEY (`id`) for fast operations
+     """
++
++    _WRITE_WAIT_MS = 200
++    # Retain the 100 ms collection ceiling under load. Flush a sparse batch
++    # after a short quiet interval rather than waiting for the entire window.
++    _BATCH_QUIET_SECONDS = 0.025
+
+     def __init__(
+             self,
+@@ -50,7 +56,9 @@
+         self.name = "DatabaseThread"
+         self.daemon = True
+         self.stopped = stopped
++        self.drain_deadline = 0.0
+         self.database_stopped_event = Event()
++        self._work_ready = Event()
+         self._rotation_lock = Lock()
+         self.__should_read = should_read
+         self.__should_write = should_write
+@@ -61,12 +69,25 @@
+         self.db = DatabaseConnector(
+             self.settings.data_file_path, self.__log, self.database_stopped_event
+         )
++        pending = handoff.load(self.db.data_file_path) if self.__should_write else None
++        self.handoff_count = 0
+         self.db.connect()
+-        self.init_table()
++        try:
++            if pending is not None:
++                handoff.recover(self.db.connection, pending)
++            self.init_table()
++            if self.__should_write:
++                self._handoff_token = handoff.writer_token(self.db.connection)
++        except Exception:
++            self.db.close()
++            raise
+         self.process_queue = processing_queue
++        self.__pending_batch = []
++        self.write_failed = False
+         self.__last_msg_check = 0
+         self.__can_prepare_new_batch = True
+         self.__next_batch = []
++        self.__batch_generation = 0
+         self.__initialized = True
+
+     def init_table(self):
+@@ -98,11 +119,13 @@
+                 "CREATE INDEX IF NOT EXISTS idx_timestamp ON messages (timestamp);"
+             )
+             cursor.close()
+-            self.db.commit()
++            if not self.db.commit():
++                raise DatabaseError("Failed to commit SQLite initialization")
+
+         except Exception as e:
+-            self.db.rollback()
+             self.__log.exception("Failed to create table or migrate data! Error: %s", e)
++            self.db.close()
++            raise
+
+     def run(self):
+         self.__log.debug("Database thread started %r", id(self))
+@@ -114,16 +137,22 @@
+             try:
+                 processing_started = monotonic()
+                 if self.__should_read:
+-                    if self.__can_prepare_new_batch and not self.__next_batch:
+-                        self.__next_batch = self.read_data()
+-                        self.__can_prepare_new_batch = False
++                    self.__prefetch()
+                 if self.__should_write:
+-                    self.process()
++                    with self._rotation_lock:
++                        if self.__should_write:
++                            self.process()
+
+                 remaining = sleep_time - (monotonic() - processing_started)
+-                if remaining > 0 and self.process_queue.empty():
+-                    sleep(remaining)
+-                if not self.__reached_size_limit:
++                if remaining > 0:
++                    # Clear before inspecting the queue: an earlier put is already
++                    # visible, a later one wakes the wait. A retired reader must
++                    # not spin on the active writer's backlog.
++                    self._work_ready.clear()
++                    if (not self.stopped.is_set() and not self.database_stopped_event.is_set()
++                            and (not self.__should_write or self.process_queue.empty())):
++                        self._work_ready.wait(remaining)
++                if not self.stopped.is_set() and not self.__reached_size_limit:
+                     now = monotonic()
+                     if now - last_time >= interval:
+                         last_time = now
+@@ -131,17 +160,59 @@
+
+             except Exception as e:
+                 self.__log.exception("Error in database thread: %s", exc_info=e)
++        # Only the current writer may finish its dequeued prefix and then
++        # consume the remaining queue. No rotation, prefetch or TTL work here.
++        while (self.__should_write and not self.database_stopped_event.is_set()
++               and monotonic() < self.drain_deadline
++               and (self.__pending_batch or not self.process_queue.empty())):
++            self.process()
++        if (self.__should_write and self.drain_deadline and not self.database_stopped_event.is_set()
++                and (self.__pending_batch or not self.process_queue.empty())):
++            self.__save_handoff()
++        self.close_db()
++        if self.__pending_batch:
++            self.__log.warning("Stopping with %d uncommitted messages in memory", len(self.__pending_batch))
+         self.__log.debug("Database thread stopped %r", id(self))
+         self.db.close()
+
++    def __save_handoff(self):
++        # Admission is closed and only this thread owns the dequeued prefix.
++        # Keep the originals in memory even if encoding or syncing fails.
++        try:
++            timestamp = int(time() * 1000)
++            while not self.process_queue.empty():
++                self.__pending_batch.append((timestamp, self.process_queue.get_nowait()))
++            handoff.save(self.db.data_file_path, self._handoff_token, self.__pending_batch)
++            self.handoff_count = len(self.__pending_batch)
++        except Exception as exc:
++            self.__log.error("Could not persist SQLite handoff (%s). Check storage before restart.",
++                             type(exc).__name__)
++
++    def __prefetch(self):
++        with self.db.lock:
++            if not self.__can_prepare_new_batch or self.__next_batch:
++                return
++            generation = self.__batch_generation
++        rows = self.read_data()
++        with self.db.lock:
++            # An acknowledgement may have cleared the cache during the read.
++            if generation == self.__batch_generation:
++                self.__next_batch = rows
++                self.__can_prepare_new_batch = False
++
+     def process_file_limit(self):
++        if self.__pending_batch:
++            # This writer owns the dequeued prefix until its transaction succeeds.
++            return False
+         if exists(self.db.data_file_path):
+             try:
+
+                 if getsize(self.db.data_file_path) >= float(self.settings.size_limit) * 1000000:
+-                    self.__reached_size_limit = True
+-                    if self._on_rotate_callback and self.__should_write:
+-                        with self._rotation_lock:
++                    with self._rotation_lock:
++                        if self.__pending_batch:
++                            return False
++                        self.__reached_size_limit = True
++                        if self._on_rotate_callback and self.__should_write:
+                             self._on_rotate_callback()
+                     return True
+
+@@ -161,65 +232,85 @@
+             ):
+                 self.__last_msg_check = cur_time
+                 self.delete_data_lte(self.settings.messages_ttl_in_days)
+-            if not self.process_queue.empty():
+-                batch = []
++            batch = self.__pending_batch
++            if not batch and not self.process_queue.empty():
+                 start_collecting = monotonic()
+                 while (
+                         len(batch) < self.settings.batch_size
+-                        and not self.stopped.is_set()
++                        and (not self.stopped.is_set() or monotonic() < self.drain_deadline)
+                         and monotonic() - start_collecting < 0.1
+                 ):
+                     try:
+-                        batch.append((cur_time, self.process_queue.get_nowait()))
+-
++                        message = self.process_queue.get_nowait()
+                     except Empty:
+-                        if monotonic() - start_collecting > 0.1:
++                        remaining = 0.1 - (monotonic() - start_collecting)
++                        if self.stopped.is_set() or self.database_stopped_event.is_set() or remaining <= 0:
+                             break
+-                        sleep(0.01)
+-
+-                if batch:
+-                    start_writing = monotonic()
+-
+-                    self.db.execute_many_write(
++                        try:
++                            message = self.process_queue.get(timeout=min(self._BATCH_QUIET_SECONDS, remaining))
++                        except Empty:
++                            break
++                    batch.append((cur_time, message))
++
++            if batch:
++                start_writing = monotonic()
++                try:
++                    self.db.write_transaction(
+                         """INSERT INTO messages (timestamp, message) VALUES (?, ?);""",
+-                        batch,
++                        batch, many=True, busy_limit_ms=self._WRITE_WAIT_MS,
+                     )
+-
+-                    self.db.commit()
+-
+-                    self.__log.trace(
+-                        "Wrote %d records in %.2f ms, queue size: %d, Avg time per 1 record: %.2f ms",
+-                        len(batch),
+-                        (monotonic() - start_writing) * 1000,
+-                        self.process_queue.qsize(),
+-                        (monotonic() - start_writing) * 1000 / len(batch),
+-                    )
+-            else:
+-                self.database_stopped_event.wait(0.1)
++                except BatchRolledBack:
++                    raise
++                except Exception:
++                    # The commit may already be visible. Neither automatic retry
++                    # nor a shutdown handoff is safe without rollback evidence.
++                    self.close_db()
++                    self.__log.error("SQLite batch outcome unknown. Writer stopped for manual review.")
++                    raise
++                self.__pending_batch = []
++                self.write_failed = False
++                self.__log.trace(
++                    "Wrote %d records in %.2f ms, queue size: %d, Avg time per 1 record: %.2f ms",
++                    len(batch),
++                    (monotonic() - start_writing) * 1000,
++                    self.process_queue.qsize(),
++                    (monotonic() - start_writing) * 1000 / len(batch),
++                )
++
+
+         except Exception as e:
+-            self.db.rollback()
+-            self.__log.exception("Failed to write data to storage! Error: %s", e)
++            if not self.write_failed:
++                self.__log.exception("Failed to write data to storage! Error: %s", e)
++            self.write_failed = bool(self.__pending_batch)
++            delay = min(0.2, self.drain_deadline - monotonic()) if self.stopped.is_set() else 0.2
++            if delay > 0:
++                self.database_stopped_event.wait(delay)
++
++    @property
++    def pending_count(self):
++        return len(self.__pending_batch)
+
+     def clean_next_batch(self):
+-        self.__next_batch = []
+-
+-    def database_has_records(self) -> bool:
++        with self.db.lock:
++            self.__batch_generation += 1
++            self.__next_batch = []
++
++    def database_has_records(self) -> Optional[bool]:
+         """
+-        Returns True if there's at least one row in messages, False otherwise.
++        Return None on a failed probe. Only a confirmed empty table permits rotation.
+         """
+         try:
+             cursor = self.db.execute_read("SELECT EXISTS(SELECT 1 FROM messages);")
+             if not cursor:
+-                return False
++                return None
+             row = cursor.fetchone()
+-            return bool(row[0])
++            return bool(row[0]) if row else None
+         except (DatabaseError, ProgrammingError, InterfaceError) as e:
+             self.__log.debug("Error checking for records: %s", e)
+-            return False
++            return None
+         except MemoryError:
+             self.__log.debug("Out of memory checking for records")
+-            return False
++            return None
+
+     def read_data(self):
+         if self.database_stopped_event.is_set() or not self.__initialized:
+@@ -227,16 +318,19 @@
+         try:
+             if self.db.closed or self.stopped.is_set() or not self.db.connection:
+                 return []
+-            if self.__next_batch:
+-                return self.__next_batch
+             start_time = monotonic()
+-            data = self.db.execute_read(
+-                """SELECT id, timestamp, message FROM messages LIMIT ?;""",
+-                (self.settings.max_read_records_count,),
+-            )
+-            if not data:
+-                return []
+-            collected_data = data.fetchall()
++            # SQLite advances the cursor during fetchall. A writer on this same
++            # connection must not append an uncommitted tail during the fetch.
++            with self.db.lock:
++                if self.__next_batch:
++                    return self.__next_batch
++                data = self.db.execute_read(
++                    """SELECT id, timestamp, message FROM messages ORDER BY id ASC LIMIT ?;""",
++                    (self.settings.max_read_records_count,),
++                )
++                if not data:
++                    return []
++                collected_data = data.fetchall()
+             elapsed_time = (monotonic() - start_time) * 1000
+             if collected_data:
+                 self.__log.trace(
+@@ -252,34 +346,19 @@
+     def interrupt(self):
+         self.db.interrupt()
+
+-    def delete_data(self, row_id):
+-        if self.database_stopped_event.is_set():
+-            return
+-        try:
+-            data = self.db.execute_write(
+-                """DELETE FROM messages WHERE id <= ?;""",
+-                [
+-                    row_id,
+-                ],
+-            )
+-            self.db.commit()
+-            return data
+-        except Exception as e:
+-            self.db.rollback()
+-            self.__log.exception("Failed to delete data from storage! Error: %s", e)
++    def delete_data(self, row_id, expected_count=None):
++        # Propagate failure to the sender: a failed commit must not count as an ack.
++        return self.db.write_transaction("DELETE FROM messages WHERE id <= ?;", [row_id],
++                                         expected_count=expected_count)
+
+     def delete_data_lte(self, days):
+         if self.database_stopped_event.is_set():
+             return
+         try:
+             ts = (datetime.datetime.now() - datetime.timedelta(days=days)).timestamp()
+-            data = self.db.execute_write(
+-                """DELETE FROM messages WHERE timestamp <= ? ;""", [ts]
+-            )
+-            self.db.commit()
+-            return data
++            return self.db.write_transaction("DELETE FROM messages WHERE timestamp <= ?;", [ts],
++                                             busy_limit_ms=self._WRITE_WAIT_MS)
+         except Exception as e:
+-            self.db.rollback()
+             self.__log.exception("Failed to delete data from storage! Error: %s", e)
+
+     def migrate_old_data(self):
+@@ -318,6 +397,7 @@
+         except Exception as e:
+             self.db.rollback()
+             self.__log.exception("Failed to migrate old data! Error: %s", e)
++            raise
+
+     def get_stored_messages_count(self) -> int:
+         if self.database_stopped_event.is_set():
+@@ -338,14 +418,20 @@
+             self.__log.exception("Failed to query message count from SQLite: %s", e)
+             return -1
+
++    def wake_up(self):
++        if not self._work_ready.is_set():
++            self._work_ready.set()
++
+     def close_db(self):
+         if not self.database_stopped_event.is_set():
+             self.database_stopped_event.set()
++            self.wake_up()
+
+     def can_prepare_new_batch(self):
+-        self.__next_batch = []
+-        self.__can_prepare_new_batch = True
+-        return self.__can_prepare_new_batch
++        with self.db.lock:
++            self.clean_next_batch()
++            self.__can_prepare_new_batch = True
++            return True
+
+     def update_logger(self):
+         self.__log = getLogger("storage")
+diff --git a/thingsboard_gateway/storage/sqlite/database_connector.py b/thingsboard_gateway/storage/sqlite/database_connector.py
+--- a/thingsboard_gateway/storage/sqlite/database_connector.py
++++ b/thingsboard_gateway/storage/sqlite/database_connector.py
+@@ -14,9 +14,13 @@
+
+ import sqlite3
+ from sqlite3 import connect, Connection
+-from threading import Lock
++from threading import RLock
+ from time import sleep
+ from typing import Optional
++
++
++class BatchRolledBack(sqlite3.DatabaseError):
++    """An open batch transaction was positively rolled back and may be retried."""
+
+
+ class DatabaseConnector:
+@@ -24,7 +28,9 @@
+         self.__log = logger
+         self.data_file_path = data_file_path
+         self.connection: Optional[Connection] = None
+-        self.lock = Lock()
++        # The writer and sender share one connection. Hold this across each
++        # queue mutation, including commit/rollback and the nested SQL calls.
++        self.lock = RLock()
+         self.database_stopped_event = database_stopped_event
+         self.__closed = True
+
+@@ -54,6 +60,10 @@
+             self.__log.exception(
+                 "Failed to connect reading connection to database", exc_info=e
+             )
++            if self.connection is not None:
++                self.connection.close()
++                self.connection = None
++            raise
+
+     def connect_on_closed_db(self, database_path):
+         try:
+@@ -67,36 +77,60 @@
+             )
+
+     def commit(self):
+-        if self.__closed or self.database_stopped_event.is_set():
+-            return False
+-        retry_count = 0
+-        max_retries = 5
+-        base_sleep_time = 0.05
+-
+-        while retry_count < max_retries and not self.database_stopped_event.is_set():
++        with self.lock:
++            for attempt in range(5):
++                if self.__closed or self.database_stopped_event.is_set() or self.connection is None:
++                    return False
++                try:
++                    self.connection.commit()
++                    return True
++                except sqlite3.OperationalError as exc:
++                    if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or attempt == 4:
++                        self.__log.exception("Failed to commit SQLite transaction")
++                        return False
++                    self.database_stopped_event.wait(0.05 * 2 ** attempt)
++                except Exception:
++                    self.__log.exception("Unexpected error during commit")
++                    return False
++
++    def write_transaction(self, sql, parameters, *, many=False, expected_count=None, busy_limit_ms=None):
++        """Publish queue changes to other readers only as a complete transaction."""
++        with self.lock:
+             try:
+-                while (
+-                    not self.database_stopped_event.is_set()
+-                    and self.connection is None
+-                    and not self.__closed
+-                ):
+-                    self.__log.debug("Connection is None. Waiting for connection...")
+-                    sleep(0.1)
+-                if not self.database_stopped_event.is_set() and not self.__closed:
+-                    with self.lock:
+-                        self.connection.commit()
+-                return True
+-            except sqlite3.OperationalError:
+-                sleep_time = base_sleep_time * (2**retry_count)
+-                self.__log.warning(
+-                    "Database locked! Retrying in %.2f ms...", sleep_time * 1000
+-                )
+-                sleep(sleep_time)
+-                retry_count += 1
+-            except Exception as e:
+-                self.__log.exception("Unexpected error during commit", exc_info=e)
+-                return False
+-        return False
++                execute = self.execute_many_write if many else self.execute_write
++                # The writer may already be blocked when stop() is requested.
++                # Bound only the attempt to obtain its write lock in WAL mode,
++                # preserving shorter limits and the sender's timeout.
++                previous = None
++                if busy_limit_ms is not None and self.connection is not None:
++                    previous = self.connection.execute("PRAGMA busy_timeout").fetchone()[0]
++                    if previous > busy_limit_ms:
++                        self.connection.execute(f"PRAGMA busy_timeout={busy_limit_ms:d}")
++                try:
++                    cursor = execute(sql, parameters)
++                finally:
++                    if previous is not None and previous > busy_limit_ms:
++                        self.connection.execute(f"PRAGMA busy_timeout={previous:d}")
++                expected = len(parameters) if many else expected_count
++                if cursor is None or (expected is not None and cursor.rowcount != expected):
++                    raise sqlite3.DatabaseError("SQLite write did not complete")
++                if not self.commit() or self.connection.in_transaction:
++                    raise sqlite3.DatabaseError("SQLite commit did not complete")
++                return cursor
++            except Exception as error:
++                try:
++                    pending = many and self.connection is not None and self.connection.in_transaction
++                    self.rollback()
++                    if self.connection is not None and self.connection.in_transaction:
++                        raise sqlite3.DatabaseError("SQLite rollback did not complete")
++                except Exception:
++                    # Never let a later operation commit an uncertain transaction.
++                    self.database_stopped_event.set()
++                    self.close()
++                    raise
++                if pending:
++                    raise BatchRolledBack("SQLite insert batch rolled back") from error
++                raise
+
+     def execute_read(self, *args):
+         """
+@@ -129,86 +163,19 @@
+             self.__log.exception("Failed to execute read query in database", exc_info=e)
+
+     def execute_write(self, *args):
+-        """
+-        Execute write query to database
+-        """
+-        if self.__closed:
+-            return None
+-        tries = 4
+-        current_try = 0
+-        while current_try < tries:
+-            try:
+-                while (
+-                    not self.database_stopped_event.is_set()
+-                    and self.connection is None
+-                    and not self.__closed
+-                ):
+-                    self.__log.debug("Connection is None. Waiting for connection...")
+-                    sleep(0.1)
+-                if (
+-                    not self.database_stopped_event.is_set()
+-                    and not self.__closed
+-                    and self.connection is not None
+-                ):
+-                    with self.lock:
+-                        cursor = self.connection.cursor()
+-                        result = cursor.execute(*args)
+-                        return result
+-            except sqlite3.OperationalError:
+-                current_try += 1
+-                sleep(0.05 * current_try)
+-            except sqlite3.ProgrammingError as e:
+-                self.__log.debug(
+-                    "Failed to execute write query in database", exc_info=e
+-                )
+-                current_try += 1
+-                sleep(0.05 * current_try)
+-            except Exception as e:
+-                self.__log.exception(
+-                    "Failed to execute write query in database", exc_info=e
+-                )
+-                current_try += 1
+-                sleep(0.05 * current_try)
++        with self.lock:
++            if self.__closed or self.database_stopped_event.is_set() or self.connection is None:
++                return None
++            return self.connection.execute(*args)
+
+     def execute_many_write(self, *args):
+-        """
+-        Execute write query with many records to database
+-        """
+-        if self.__closed:
+-            return None
+-        tries = 4
+-        current_try = 0
+-        while current_try < tries:
+-            try:
+-                while (
+-                    not self.database_stopped_event.is_set() and self.connection is None
+-                ):
+-                    self.__log.debug("Connection is None. Waiting for connection...")
+-                    sleep(0.1)
+-                if (
+-                    not self.database_stopped_event.is_set()
+-                    and not self.__closed
+-                    and self.connection is not None
+-                ):
+-                    with self.lock:
+-                        cursor = self.connection.cursor()
+-                        cursor.execute("BEGIN TRANSACTION;")
+-                        return cursor.executemany(*args)
+-            except sqlite3.OperationalError:
+-                current_try += 1
+-                sleep(0.05 * current_try)
+-            except sqlite3.ProgrammingError as e:
+-                self.__log.debug(
+-                    "Failed to execute write query in database", exc_info=e
+-                )
+-                current_try += 1
+-                sleep(0.05 * current_try)
+-            except Exception as e:
+-                self.__log.exception(
+-                    "Failed to execute write query in database", exc_info=e
+-                )
+-                current_try += 1
+-                sleep(0.05 * current_try)
++        with self.lock:
++            if self.__closed or self.database_stopped_event.is_set() or self.connection is None:
++                return None
++            # A failed executemany can leave a successful prefix in the transaction.
++            # Retry the batch only after write_transaction has rolled it back.
++            self.connection.execute("BEGIN TRANSACTION;")
++            return self.connection.executemany(*args)
+
+     def rollback(self):
+         """
+diff --git a/thingsboard_gateway/storage/sqlite/handoff.py b/thingsboard_gateway/storage/sqlite/handoff.py
+new file mode 100644
+--- /dev/null
++++ b/thingsboard_gateway/storage/sqlite/handoff.py
+@@ -0,0 +1,102 @@
++# SPDX-License-Identifier: Apache-2.0
++"""One planned-stop handoff per storage directory, owned by its last writer."""
++from hashlib import sha256
++import json
++import os
++from pathlib import Path
++from sqlite3 import DatabaseError
++from stat import S_ISREG
++
++
++def _file(database):
++    # Use one fixed name even after rotation. Never take a path from the payload.
++    return Path(database).with_name("data.db.handoff")
++
++
++def _sync_directory(directory):
++    if os.name == "posix":
++        fd = os.open(directory, os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++
++
++def save(database, token, rows):
++    """Exclusive creation protects an earlier handoff, including a partial one."""
++    path = _file(database)
++    if any(not isinstance(message, str) for _, message in rows):
++        raise DatabaseError("SQLite handoff requires text messages")
++    body = json.dumps([1, Path(database).name, token, rows],
++                      ensure_ascii=False, separators=(",", ":")).encode("utf-8")
++    checksum = sha256(body).hexdigest().encode("ascii")
++    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
++        stream.write(checksum + b"\n")
++        stream.write(body)
++        stream.flush()
++        os.fsync(stream.fileno())
++    _sync_directory(path.parent)
++
++
++def load(database):
++    """Check the target before SQLite can create an empty replacement."""
++    path = _file(database)
++    try:
++        mode = path.lstat().st_mode
++    except FileNotFoundError:
++        return None
++    try:
++        if not S_ISREG(mode) or not S_ISREG(Path(database).lstat().st_mode):
++            raise DatabaseError("SQLite handoff requires regular files")
++    except FileNotFoundError as exc:
++        raise DatabaseError("Missing writer database for SQLite handoff") from exc
++    with path.open("rb") as stream:
++        checksum = stream.readline(65)
++        body = stream.read()
++    digest = sha256(body).hexdigest()
++    if checksum != digest.encode("ascii") + b"\n":
++        raise DatabaseError("Incomplete or damaged SQLite handoff")
++    try:
++        version, target, token, rows = json.loads(body)
++        if (version != 1 or target != Path(database).name or not isinstance(token, str)
++                or not isinstance(rows, list) or not rows
++                or any(not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int
++                       or not isinstance(row[1], str) for row in rows)):
++            raise ValueError
++    except (TypeError, ValueError) as exc:
++        raise DatabaseError("Invalid or mismatched SQLite handoff") from exc
++    return path, token, digest, rows
++
++
++def writer_token(connection):
++    """One receipt binds even the first handoff to this DB and detects stale files."""
++    with connection:
++        connection.execute("""CREATE TABLE IF NOT EXISTS gateway_handoff (
++            slot INTEGER PRIMARY KEY CHECK(slot = 1), token TEXT NOT NULL)""")
++        receipt = connection.execute("SELECT token FROM gateway_handoff WHERE slot=1").fetchone()
++        if receipt is None:
++            connection.execute("INSERT INTO gateway_handoff VALUES (1, hex(randomblob(32)))")
++            receipt = connection.execute("SELECT token FROM gateway_handoff WHERE slot=1").fetchone()
++        if receipt is None or not isinstance(receipt[0], str) or len(receipt[0]) != 64:
++            raise DatabaseError("Invalid SQLite handoff receipt")
++        return receipt[0]
++
++
++def recover(connection, pending):
++    """Restore before prefetch, rotation or any new admission can observe this DB."""
++    path, previous, digest, rows = pending
++    connection.execute("PRAGMA synchronous=FULL")
++    with connection:
++        connection.execute("BEGIN IMMEDIATE")
++        receipt = connection.execute("SELECT token FROM gateway_handoff WHERE slot=1").fetchone()
++        if receipt is None or receipt[0] not in (previous, digest):
++            raise DatabaseError("Stale SQLite handoff or wrong writer database")
++        if receipt[0] == previous:
++            inserted = connection.executemany("INSERT INTO messages (timestamp, message) VALUES (?, ?)", rows)
++            updated = connection.execute("UPDATE gateway_handoff SET token=? WHERE slot=1", (digest,))
++            if inserted.rowcount != len(rows) or updated.rowcount != 1:
++                raise DatabaseError("Incomplete SQLite handoff recovery")
++    # A crash or cleanup failure here leaves a receipt for the next startup.
++    connection.execute("PRAGMA synchronous=NORMAL")
++    path.unlink()
++    _sync_directory(path.parent)
+diff --git a/thingsboard_gateway/storage/sqlite/sqlite_event_storage.py b/thingsboard_gateway/storage/sqlite/sqlite_event_storage.py
+--- a/thingsboard_gateway/storage/sqlite/sqlite_event_storage.py
++++ b/thingsboard_gateway/storage/sqlite/sqlite_event_storage.py
+@@ -18,7 +18,7 @@
+ from os import path, makedirs, remove
+ from queue import Queue, Full
+ from sqlite3 import ProgrammingError, DatabaseError
+-from threading import Event, Thread
++from threading import Event, Lock, Thread, current_thread
+ from time import sleep, monotonic
+
+ from thingsboard_gateway.storage.event_storage import EventStorage
+@@ -35,6 +35,10 @@
+         self.__log = logger
+         self.__log.info("Sqlite Storage initializing...")
+         self.write_queue = Queue(-1)
++        self.__admission_lock = Lock()
++        self.__stop_lock = Lock()
++        self.__stopping = False
++        self.__join_thread_timeout = 5
+         self.stopped = Event()
+
+         self.__settings = config if isinstance(config, StorageSettings) else StorageSettings(config)
+@@ -72,11 +76,6 @@
+             on_rotate_callback=self.on_write_database_callback
+
+         )
+-        self.__write_database.start()
+-        self.__log.debug("Write DB thread started for %s", self.__write_database_name)
+-
+-        self.__write_database.init_table()
+-
+         override_read_db_settings = copy(self.__settings)
+         self.update_settings(
+             storage_settings=override_read_db_settings,
+@@ -88,15 +87,18 @@
+             self.__read_database.should_read = True
+         else:
+
+-            self.__read_database = Database(
+-                override_read_db_settings,
+-                self.write_queue,
+-                self.__log,
+-                stopped=self.stopped,
+-                should_read=True,
+-                should_write=False,
+-            )
+-
++            try:
++                self.__read_database = Database(
++                    override_read_db_settings,
++                    self.write_queue,
++                    self.__log,
++                    stopped=self.stopped,
++                    should_read=True,
++                    should_write=False,
++                )
++            except Exception:
++                self.__write_database.db.close()
++                raise
+             self.__read_database.start()
+             self.__log.debug("Read DB thread started for %s", self.__read_database_name)
+
+@@ -106,16 +108,19 @@
+             self.__write_database_name,
+         )
+         self._database_files = self.__pointer.sort_db_files()
+-
+-        if not self.__read_database.database_has_records():
++        self.__write_database.start()
++        self.__log.debug("Write DB thread started for %s", self.__write_database_name)
++
++        if self.__read_database.database_has_records() is False:
+             self.__read_database.process_file_limit()
+             if self.__read_database.reached_size_limit:
+                 self.__log.debug("Initial read DB oversize & empty → rotating")
+                 self.__rotate_read_database()
+-        if not self.__read_database.database_has_records() and len(self._database_files) > 1:
++        if len(self._database_files) > 1 and self.__read_database.database_has_records() is False:
+             self.__rotate_read_database()
+         self.delete_time_point = 0
+-        self.__join_thread_timeout = 5
++        self.__read_count = 0
++        self.__blocked_row_id = None
+         self.__event_pack_processing_start = monotonic()
+
+     def __select_initial_db_files(self):
+@@ -193,7 +198,6 @@
+             self.__read_database.should_write = False
+
+     def __finalize_write_database_thread(self) -> None:
+-        self.__write_database.db.commit()
+         try:
+             self.__write_database.interrupt()
+             self.__log.trace("Interrupted oversize DB thread")
+@@ -230,29 +234,45 @@
+         return False
+
+     def __rotate_read_database(self):
++        # The first empty probe may precede a concurrent commit. Once the
++        # writer has handed over, no further writes may target this file.
++        reader = self.__read_database
++        if reader is self.__write_database or reader.should_write or reader.pending_count:
++            return
++        if reader.database_has_records() is not False:
++            return
+         self.__log.debug("Rotate after read completion")
+         if path.exists(self.__read_database.settings.data_file_path):
+-            self.__delete_db_files(self.__read_database.settings.data_file_path)
++            if not self.__delete_db_files(self.__read_database.settings.data_file_path):
++                return
+         self.delete_time_point = 0
+-
+-        if len(self._database_files) > 1:
+-            self.__create_read_database()
+-        else:
+-            self.__log.trace("Only one DB left, reusing write DB")
+-            self.__read_database = self.__write_database
+-            self.__read_database.should_read = True
+-
+-        self.__check_and_handle_max_db_count()
++        self.__read_count = 0
++        self.__blocked_row_id = None
++
++        with self.__admission_lock:
++            if self.__stopping:
++                return
++            if len(self._database_files) > 1:
++                self.__create_read_database()
++            else:
++                self.__log.trace("Only one DB left, reusing write DB")
++                self.__read_database = self.__write_database
++                self.__read_database.should_read = True
++
++            self.__check_and_handle_max_db_count()
+
+     def event_pack_processing_done(self):
+         self.__log.trace(
+             "Batch done in %d ms",
+             int((monotonic() - self.__event_pack_processing_start) * 1000),
+         )
+-        if not self.stopped.is_set():
+-            self.delete_data(self.delete_time_point)
++        if not self.stopped.is_set() and self.delete_time_point:
++            if self.delete_data(self.delete_time_point) is None:
++                raise DatabaseError("SQLite did not acknowledge the current batch")
++            self.delete_time_point = 0
++            self.__read_count = 0
+             self.__read_database.can_prepare_new_batch()
+-            if not self.__read_database.database_has_records():
++            if self.__read_database.database_has_records() is False:
+
+                 self.__read_database.process_file_limit()
+                 if self.__read_database.reached_size_limit:
+@@ -270,7 +290,7 @@
+             ):
+                 self.__rotate_read_database()
+             if not data_from_storage and len(
+-                    self._database_files) > 1 and not self.__read_database.database_has_records():
++                    self._database_files) > 1 and self.__read_database.database_has_records() is False:
+                 self.__rotate_read_database()
+             event_pack_messages = self.process_event_storage_data(
+                 data_from_storage=data_from_storage,
+@@ -291,73 +311,60 @@
+             return []
+
+     def process_event_storage_data(self, data_from_storage, event_pack_messages):
+-
++        # DELETE uses id <= boundary. Only the latest read's ordered prefix is safe.
++        self.delete_time_point = 0
++        self.__read_count = 0
+         if not data_from_storage:
+             return []
+         for row in data_from_storage:
+             try:
+-                if not row:
+-                    return []
++                row_id = row["id"]
+                 element_to_insert = row["message"]
+                 if not element_to_insert:
+-                    continue
++                    if self.__blocked_row_id != row_id:
++                        self.__log.error("Empty message at SQLite row %s blocks this and later rows", row_id)
++                        self.__blocked_row_id = row_id
++                    break
+
+                 event_pack_messages.append(element_to_insert)
+-                if not self.delete_time_point or self.delete_time_point < row["id"]:
+-                    self.delete_time_point = row["id"]
+-            except (IndexError, KeyError) as e:
+-
+-                self.__log.error(
+-                    "Failed to extract message from storage row %r: %s", row, e, )
+-                self.__log.debug("Stack:", exc_info=e)
+-                continue
++                self.delete_time_point = row_id
+             except Exception as e:
+-                self.__log.error(
+-                    "Error occurred while reading data from storage: %s", e
+-                )
+-
++                self.__log.error("Cannot read SQLite row; retaining this and later rows: %s", e)
++                break
++
++        self.__read_count = len(event_pack_messages)
+         return event_pack_messages
+
+-    def __finalize_read_database_thread(self):
+-        try:
+-            timeout = 2.0
+-            start = monotonic()
+-            while (
+-                    not self.__read_database.process_queue.empty()
+-                    and monotonic() - start < timeout
+-            ):
+-                sleep(0.05)
+-            self.__read_database.db.commit()
+-            self.__read_database.interrupt()
+-            self.__read_database.join(timeout=self.__join_thread_timeout)
+-            self.__read_database.close_db()
+-            self.__read_database.db.close()
+-        except Exception:
+-            self.__log.debug("Interruption during delete cleanup")
+-            sleep(0.1)
+-
+     def __delete_db_files(self, path_to_db_file):
+-
+-        self.__finalize_read_database_thread()
+-        deleted = False
++        reader = self.__read_database
++        reader.close_db()
++        reader.interrupt()
++        if reader.is_alive():
++            reader.join(timeout=self.__join_thread_timeout)
++            if reader.is_alive():
++                self.__log.error("Reader still active, retaining %s", path_to_db_file)
++                return False
++        reader.db.close()
++        if not reader.db.closed:
++            return False
+         for suffix in ("", "-shm", "-wal"):
+             full = path_to_db_file + suffix
+             if path.exists(full):
+                 try:
+                     remove(full)
+-                    deleted = True
+-                except Exception as e:
++                except OSError as e:
+                     self.__log.exception("Failed delete %s: %s", full, e)
+-        if deleted:
+-            self._database_files.remove(self.__read_database.settings.db_file_name)
+-        if not deleted:
+-            self.__log.error("No DB files to delete under %s", path_to_db_file)
++                    if not suffix:
++                        return False
++        self._database_files.remove(reader.settings.db_file_name)
++        return True
+
+     def read_data(self):
+         return self.__read_database.read_data()
+
+     def delete_data(self, row_id):
+-        return self.__read_database.delete_data(row_id=row_id)
++        expected = self.__read_count if row_id == self.delete_time_point else None
++        return self.__read_database.delete_data(row_id=row_id, expected_count=expected)
+
+     def __prepare_new_db_configuration(self) -> StorageSettings:
+         new_db_name = self.__pointer.generate_new_file_name()
+@@ -391,35 +398,98 @@
+             self.__log.debug("Write DB %s reached limit",
+                              self.__write_database.settings.db_file_name, )
+             new_write_database_config = self.__prepare_new_db_configuration()
+-            self.__cleanup_write_db_after_thread_termination()
+-            self.__start_write_database(new_config=new_write_database_config)
++            with self.__admission_lock:
++                if self.__stopping:
++                    return
++                self.__cleanup_write_db_after_thread_termination()
++                self.__start_write_database(new_config=new_write_database_config)
+
+     def put(self, message):
+         try:
+-
+-            if self.__is_max_db_amount_reached:
++            if self.__stopping:
+                 return False
+-            if not self.stopped.is_set():
+-                if self.__write_database is None or self.__write_database.reached_size_limit and self.__check_and_handle_max_db_count():
++            self.__log.trace("Attempting to queue message")
++            # Admission, writer handoff and the stop boundary are serialized.
++            # Never hold this lock while waiting for the final drain.
++            with self.__admission_lock:
++                writer = self.__write_database
++                if (self.__stopping or self.stopped.is_set() or self.__is_max_db_amount_reached
++                        or writer is None or writer.database_stopped_event.is_set() or not writer.should_write):
+                     return False
+-                self.__log.trace("Queuing message: %r", message)
++                if writer.reached_size_limit and self.__check_and_handle_max_db_count():
++                    return False
++                if writer.write_failed and self.write_queue.qsize() >= writer.settings.batch_size:
++                    return False
++                if self.__stopping:
++                    return False
+                 self.write_queue.put_nowait(message)
++                writer.wake_up()
+                 return True
+-            return False
+         except Full:
+             self.__log.error("Storage queue full—dropped message")
+             return False
+         except Exception as e:
+             self.__log.exception("Failed to put message, %s", e)
+
++    @property
++    def uncommitted_count(self):
++        """Memory backlog, exact once the writer has terminated."""
++        writer = self.__write_database
++        return self.write_queue.qsize() + (writer.pending_count if writer else 0)
++
++    @property
++    def handoff_count(self):
++        """Uncommitted records saved for the next startup by this instance."""
++        writer = self.__write_database
++        return writer.handoff_count if writer else 0
++
+     def stop(self):
+-        self.stopped.set()
+-        self.__read_database.close_db()
+-        self.__write_database.close_db()
+-        collect()
++        """Stop admissions and wait within the existing join budget for local commit."""
++        if not self.__stop_lock.acquire(blocking=False):
++            return False  # Another caller (possibly a nested signal) is already stopping.
++        try:
++            self.__stopping = True
++            budget = self.__join_thread_timeout
++            deadline = monotonic() + budget
++            if not self.__admission_lock.acquire(timeout=budget):
++                self.stopped.set()
++                self.__log.warning("SQLite stop timed out during admission; uncommitted count unknown")
++                return False
++            try:
++                writer = self.__write_database
++                reader = self.__read_database
++                if not self.stopped.is_set():
++                    if writer is not None:
++                        # Leave time for the last write attempt and connection close.
++                        writer.drain_deadline = deadline - min(0.5, budget / 3)
++                    self.stopped.set()
++            finally:
++                self.__admission_lock.release()
++
++            complete = True
++            for worker in (writer,) if reader is writer else (writer, reader):
++                if worker is None:
++                    complete = False
++                    continue
++                if worker.ident is None:
++                    worker.close_db()
++                    worker.db.close()
++                elif worker is not current_thread():
++                    worker.wake_up()
++                    worker.join(max(0, deadline - monotonic()))
++                if worker.is_alive() or not worker.db.closed:
++                    complete = False
++            remaining = self.uncommitted_count
++            if remaining or not complete:
++                self.__log.warning("SQLite stop incomplete: %d uncommitted messages, %d saved for restart, "
++                                   "workers closed=%s", remaining, self.handoff_count, complete)
++                return False
++            return True
++        finally:
++            self.__stop_lock.release()
+
+     def len(self):
+-        write_queue_size = self.write_queue.qsize()
++        write_queue_size = self.uncommitted_count
+         read_database_stored_messages_count = (
+             self.__read_database.get_stored_messages_count()
+         )
+diff --git a/thingsboard_gateway/tb_utility/tb_gateway_remote_configurator.py b/thingsboard_gateway/tb_utility/tb_gateway_remote_configurator.py
+--- a/thingsboard_gateway/tb_utility/tb_gateway_remote_configurator.py
++++ b/thingsboard_gateway/tb_utility/tb_gateway_remote_configurator.py
+@@ -274,8 +274,7 @@
+                             request_processed = False
+                             for (name, func) in self._handlers.items():
+                                 if fullmatch(name, attr_name):
+-                                    func(request_config)
+-                                    request_processed = True
++                                    request_processed = func(request_config) is not False
+                                     break
+                             if not request_processed:
+                                 self.__log.error("Cannot process request for %s", attr_name)
+@@ -388,12 +387,22 @@
+     def _handle_storage_configuration_update(self, config):
+         self.__log.debug('Processing storage configuration update...')
+
+-        old_event_storage_config = self._gateway._event_storage.get_configuration()
+-        self._gateway._event_storage.stop()
++        storage_class = self._gateway.event_storage_types[config["type"]]
+         storage_logger = self._gateway.remote_handler.get_logger('storage')
+-        try:
+-            storage_class = self._gateway.event_storage_types[config["type"]]
+-            self._gateway._event_storage.stop()
++        old_storage = self._gateway._event_storage
++        old_event_storage_config = old_storage.get_configuration()
++        # A failed stop can leave a live writer or an unresolved handoff. Only
++        # a completed stop permits constructing either storage implementation.
++        try:
++            stopped = old_storage.stop()
++        except Exception as exc:
++            self.__log.error("Storage switch cancelled after stop raised %s. Inspect the original queue.",
++                             type(exc).__name__)
++            return False
++        if stopped is False or self._gateway.stopped:  # Legacy storage returns None on success.
++            self.__log.error("Storage switch cancelled. Check the original queue before restarting.")
++            return False
++        try:
+             self._gateway._event_storage = storage_class(config, storage_logger, self._gateway.stop_event)
+         except Exception as e:
+             self.__log.error('Something went wrong with applying the new storage configuration. Reverting...')
+@@ -402,6 +411,7 @@
+             self._gateway._event_storage = old_storage_class(old_event_storage_config,
+                                                              storage_logger,
+                                                              self._gateway.stop_event)
++            return False
+         else:
+             self.storage_configuration = config
+             with open(self._gateway.get_config_path() + "tb_gateway.json", "w", encoding="UTF-8") as file:

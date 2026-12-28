@@ -1,0 +1,7 @@
+This repository is published for inspection. No additional license is
+granted for original EdgeGuard code outside the gateway patch. Existing
+third-party rights and the permissions granted by the hosting service
+remain unchanged.
+
+The gateway patch is distributed under Apache License 2.0. See
+gateway/LICENSE, gateway/README.md and THIRD_PARTY_NOTICES.md.

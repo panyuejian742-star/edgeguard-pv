@@ -1,0 +1,40 @@
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+
+# Python
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime data
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.pid
+*.sock
+sessions/
+artifacts/
+runtime-state/
+logs/
+
+# Models
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.onnx
+
+# Windows metadata
+*:Zone.Identifier

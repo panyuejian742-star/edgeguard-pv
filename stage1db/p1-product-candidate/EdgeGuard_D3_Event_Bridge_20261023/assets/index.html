@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="智链卫士设备监测与故障诊断工作台">
+  <title>总览 · 智链卫士 EdgeGuard</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brandmark" aria-hidden="true">EG</span>
+        <div><strong>智链卫士</strong><small>EdgeGuard</small></div>
+      </div>
+      <nav class="nav" aria-label="主导航">
+        <a href="#overview" data-nav="overview" aria-current="page">总览</a>
+        <a href="#devices" data-nav="devices">设备管理</a>
+        <a href="#diagnosis" data-nav="diagnosis">故障诊断</a>
+        <a href="#history" data-nav="history">AI 诊断历史</a>
+        <a href="#review" data-nav="review">人工审核</a>
+        <a href="#evidence" data-nav="evidence">证据查询</a>
+      </nav>
+    </aside>
+
+    <div class="workspace">
+      <header class="toolbar">
+        <p id="load-state" role="status">正在读取数据…</p>
+        <div class="toolbar-actions">
+          <span class="mode-label">仅查看</span>
+          <button type="button" id="refresh">刷新数据</button>
+        </div>
+      </header>
+
+      <main id="main-content" tabindex="-1">
+        <section data-page="overview" aria-labelledby="overview-title">
+          <header class="page-heading">
+            <h1 id="overview-title" tabindex="-1">总览</h1>
+            <p>查看设备采集情况和最近返回的故障诊断。</p>
+          </header>
+          <div class="status-band">
+            <div>
+              <h2>采集记录</h2>
+              <strong id="session-activity">正在读取…</strong>
+              <p id="gateway-state">正在检查网关运行状态。</p>
+            </div>
+            <div>
+              <h2>本次故障诊断</h2>
+              <strong id="latest-d3">正在读取…</strong>
+              <p><a href="#diagnosis" data-nav="diagnosis">查看诊断记录 <span aria-hidden="true">→</span></a></p>
+            </div>
+          </div>
+          <dl class="metrics" aria-label="记录统计">
+            <div><dt>有采集记录的设备</dt><dd id="device-count">—</dd></div>
+            <div><dt>记录中处于采集异常</dt><dd id="issue-count">—</dd></div>
+            <div><dt>待处理的采集记录</dt><dd id="pending-count">—</dd></div>
+            <div><dt>已保存的 AI 报告</dt><dd id="diagnosis-count">—</dd></div>
+          </dl>
+        </section>
+
+        <section data-page="devices" aria-labelledby="devices-title" hidden>
+          <header class="page-heading">
+            <h1 id="devices-title" tabindex="-1">设备管理</h1>
+            <p>按设备查看采集记录、异常与恢复情况。当前数据来自模拟逆变器。</p>
+          </header>
+          <div class="device-grid">
+            <section class="panel">
+              <h2>设备采集状态</h2>
+              <div id="device-list"><p class="placeholder">正在读取设备…</p></div>
+            </section>
+            <section class="panel">
+              <div class="panel-heading"><h2>异常与恢复</h2><span id="transition-count" class="badge">—</span></div>
+              <div id="timeline-content"><p class="placeholder">正在读取记录…</p></div>
+            </section>
+          </div>
+        </section>
+
+        <section data-page="diagnosis" aria-labelledby="diagnosis-title" hidden>
+          <header class="page-heading">
+            <h1 id="diagnosis-title" tabindex="-1">故障诊断</h1>
+            <p>查看本次采集记录生成的诊断。故障原因仍需现场核实。</p>
+          </header>
+          <section class="panel">
+            <div class="panel-heading"><h2>诊断记录</h2><span id="d3-count" class="badge">—</span></div>
+            <div id="d3-new-events"><p class="placeholder">正在读取诊断…</p></div>
+          </section>
+        </section>
+
+        <section data-page="history" aria-labelledby="history-title" hidden>
+          <header class="page-heading">
+            <h1 id="history-title" tabindex="-1">AI 诊断历史</h1>
+            <p>查阅已保存的 AI 分析、证据和建议核查事项。</p>
+          </header>
+          <section class="panel">
+            <div class="panel-heading"><h2>历史报告</h2><span class="badge" id="review-label">读取中</span></div>
+            <p id="model-name" class="muted">正在读取报告…</p>
+            <div id="diagnosis-claims"></div>
+            <div id="checks" hidden>
+              <h3>建议核查</h3>
+              <ol id="check-list" class="check-list"></ol>
+            </div>
+          </section>
+        </section>
+
+        <section data-page="review" aria-labelledby="review-title" hidden>
+          <header class="page-heading">
+            <h1 id="review-title" tabindex="-1">人工审核</h1>
+            <p>查看最近诊断中的模型建议和已核验决定。审批由现有人工审核流程办理。</p>
+          </header>
+          <dl class="metrics review-metrics" aria-label="最近返回记录的审核统计">
+            <div><dt>待确认的模型建议</dt><dd id="review-pending">—</dd></div>
+            <div><dt>已核验的审核决定</dt><dd id="review-reviewed">—</dd></div>
+          </dl>
+          <section class="panel">
+            <div class="panel-heading"><h2>审核记录</h2><span class="badge" id="review-schema">读取中</span></div>
+            <div id="review-items"><p class="placeholder">正在读取审核记录…</p></div>
+          </section>
+        </section>
+
+        <section data-page="evidence" aria-labelledby="evidence-title" hidden>
+          <header class="page-heading">
+            <h1 id="evidence-title" tabindex="-1">证据查询</h1>
+            <p>从诊断进入，或按编号查询采集证据。</p>
+          </header>
+          <section class="panel">
+            <h2>按编号查询</h2>
+            <form id="evidence-form" class="evidence-form" novalidate>
+              <div>
+                <label for="evidence-source">证据来源</label>
+                <select id="evidence-source">
+                  <option value="session">本次采集记录</option>
+                  <option value="history">AI 历史报告</option>
+                </select>
+              </div>
+              <div>
+                <label for="evidence-input">证据编号</label>
+                <input id="evidence-input" type="text" placeholder="输入 64 位证据编号" spellcheck="false" autocomplete="off">
+              </div>
+              <button type="submit">查询</button>
+            </form>
+            <div id="evidence-result" class="evidence-result" role="status"></div>
+          </section>
+          <section class="panel">
+            <h2>历史报告证据核对</h2>
+            <div id="linkage-status"><p class="placeholder">正在核对证据引用…</p></div>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,43 @@
+# EdgeGuard supervised local TB CE / PG template (NOT a byte-for-byte copy of the existing stack).
+# A separate Docker project and volume isolate the demonstration database.
+name: edgeguard-supervised-release
+
+services:
+  postgres:
+    image: postgres:18
+    restart: "no"
+    environment:
+      POSTGRES_DB: ${EDGEGUARD_DB_NAME:?Set EDGEGUARD_DB_NAME in deployment/.env}
+      POSTGRES_USER: ${EDGEGUARD_DB_USER:?Set EDGEGUARD_DB_USER in deployment/.env}
+      POSTGRES_PASSWORD: ${EDGEGUARD_DB_PASSWORD:?Set EDGEGUARD_DB_PASSWORD in deployment/.env}
+    volumes:
+      # PostgreSQL 18+ official image volume root (NOT /var/lib/postgresql/data).
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  thingsboard-ce:
+    image: thingsboard/tb-node:4.3.1.6
+    restart: "no"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${EDGEGUARD_DB_NAME:?Set EDGEGUARD_DB_NAME}
+      SPRING_DATASOURCE_USERNAME: ${EDGEGUARD_DB_USER:?Set EDGEGUARD_DB_USER}
+      SPRING_DATASOURCE_PASSWORD: ${EDGEGUARD_DB_PASSWORD:?Set EDGEGUARD_DB_PASSWORD}
+      TB_QUEUE_TYPE: ${EDGEGUARD_TB_QUEUE_TYPE:-in-memory}
+      TB_SERVICE_ID: ${EDGEGUARD_TB_SERVICE_ID:-tb-ce-node}
+    ports:
+      - "127.0.0.1:18080:8080"
+      - "127.0.0.1:11883:1883"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+
+networks:
+  default: {}

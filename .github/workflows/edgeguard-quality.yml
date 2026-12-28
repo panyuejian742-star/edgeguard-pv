@@ -1,0 +1,59 @@
+name: EdgeGuard source quality
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: edgeguard-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-integrity:
+    name: source-integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check source scope, accepted pins, syntax and credential patterns
+        run: python -B scripts/ci/preflight.py
+      - name: Check browser JavaScript syntax
+        run: node --check stage1db/p1-product-candidate/EdgeGuard_D3_Event_Bridge_20261023/assets/app.js
+      - name: Check complete branch diff for whitespace errors
+        run: |
+          git show --format= --check HEAD
+          base="$(git merge-base origin/main HEAD)"
+          test -n "$base"
+          git diff --check "$base" HEAD
+
+  isolated-tests:
+    name: isolated-tests (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify clean Git archive and run all isolated test suites
+        run: python -B scripts/ci/isolated.py --out "${{ runner.temp }}/edgeguard-tests-${{ matrix.python }}"
